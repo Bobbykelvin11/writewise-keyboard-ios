@@ -176,7 +176,10 @@ enum AIService {
         case .professional: return RewriteEngine.professional(t)
         case .fixGrammar: return RewriteEngine.fixGrammar(t)
         case .summarize: return RewriteEngine.basicSummary(t)
-        case .reply, .compose, .lengthen, .translate: return nil
+        case .reply:
+            let r = ReplyCore.blendTemplate(t, styles: ReplyCore.defaultSelection, personalVocab: [], lastMe: nil)
+            return r.isEmpty ? nil : r
+        case .compose, .lengthen, .translate: return nil
         }
     }
 
