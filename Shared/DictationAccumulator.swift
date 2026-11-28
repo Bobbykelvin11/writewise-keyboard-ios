@@ -16,7 +16,7 @@ struct DictationAccumulator: Equatable {
     private(set) var segment = ""
 
     /// committed + current partial, what the panel shows and what Done inserts.
-    var text: String { Self.join(committed, segment) }
+    var text: String { Self.merge(committed, segment) }
     var isEmpty: Bool { text.isEmpty }
 
     static func join(_ a: String, _ b: String) -> String {
@@ -25,6 +25,28 @@ struct DictationAccumulator: Equatable {
         if x.isEmpty { return y }
         if y.isEmpty { return x }
         return x + " " + y
+    }
+
+    private static func norm(_ w: Substring) -> String {
+        String(w.lowercased().filter { $0.isLetter || $0.isNumber || $0 == "'" })
+    }
+
+    /// Joins two pieces, dropping words repeated across the boundary
+    /// ("…see you at the" + "at the station" -> "…see you at the station").
+    /// Only overlaps of 2+ words are removed, so a deliberate "no no" stays.
+    static func merge(_ a: String, _ b: String) -> String {
+        let at = a.split(whereSeparator: { $0.isWhitespace })
+        let bt = b.split(whereSeparator: { $0.isWhitespace })
+        guard at.count >= 2, bt.count >= 2 else { return join(a, b) }
+        let an = at.map(norm), bn = bt.map(norm)
+        var k = min(8, an.count, bn.count)
+        while k >= 2 {
+            if Array(an.suffix(k)) == Array(bn.prefix(k)) {
+                return join(a, bt.dropFirst(k).joined(separator: " "))
+            }
+            k -= 1
+        }
+        return join(a, b)
     }
 
     private static func commonPrefix(_ a: String, _ b: String) -> Int {
@@ -46,7 +68,7 @@ struct DictationAccumulator: Equatable {
             segment = new
         } else {
             // recognizer restarted its transcript after a pause: keep the old words
-            committed = Self.join(committed, segment)
+            committed = Self.merge(committed, segment)
             segment = new
         }
     }
@@ -54,7 +76,7 @@ struct DictationAccumulator: Equatable {
     /// The current segment ended (isFinal, task restart or error): commit its best text.
     mutating func endSegment(final raw: String? = nil) {
         if let f = raw { partial(f) }
-        committed = Self.join(committed, segment)
+        committed = Self.merge(committed, segment)
         segment = ""
     }
 

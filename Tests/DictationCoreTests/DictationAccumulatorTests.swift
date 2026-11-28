@@ -61,3 +61,52 @@ final class DictationAccumulatorTests: XCTestCase {
         XCTAssertTrue(a.isEmpty)
     }
 }
+
+final class DictationOverlapTests: XCTestCase {
+    func testOverlapAcrossSegmentsIsRemoved() {
+        var a = DictationAccumulator()
+        a.partial("I will see you at the")
+        a.endSegment()
+        a.partial("at the station tomorrow")
+        XCTAssertEqual(a.text, "I will see you at the station tomorrow")
+    }
+
+    func testSingleWordRepeatIsKept() {
+        var a = DictationAccumulator()
+        a.partial("I said no")
+        a.endSegment()
+        a.partial("no way")
+        XCTAssertEqual(a.text, "I said no no way")
+    }
+}
+
+final class DictationPolishTests: XCTestCase {
+    func testPolishKeepsEveryWordInOrder() {
+        let raw = "um so i think we should um meet at the cafe tomorrow uh around noon what do you think"
+        let out = DictationPolish.polish(raw)
+        XCTAssertTrue(DictationPolish.sameWords(raw, out), out)
+        XCTAssertEqual(DictationPolish.words(out),
+                       ["so", "i", "think", "we", "should", "meet", "at", "the", "cafe", "tomorrow", "around", "noon", "what", "do", "you", "think"])
+    }
+
+    func testPolishFixesCapitalizationAndSpacing() {
+        XCTAssertEqual(DictationPolish.polish("hello there , i am here . see you soon"),
+                       "Hello there, I am here. See you soon.")
+    }
+
+    func testPolishRemovesOnlyFillers() {
+        XCTAssertEqual(DictationPolish.polish("Um, I need, uh, two tickets."), "I need, two tickets.")
+        XCTAssertEqual(DictationPolish.polish("Umbrella under the bridge"), "Umbrella under the bridge.")
+    }
+
+    func testPolishNeverChangesWords() {
+        for raw in ["gonna wanna kinda", "their there they're", "I could of went", "its it's", "me and him went"] {
+            XCTAssertTrue(DictationPolish.sameWords(raw, DictationPolish.polish(raw)), raw)
+        }
+    }
+
+    func testSameWordsDetectsChanges() {
+        XCTAssertFalse(DictationPolish.sameWords("I could of went", "I could have gone."))
+        XCTAssertTrue(DictationPolish.sameWords("i could of went", "I could of went."))
+    }
+}
