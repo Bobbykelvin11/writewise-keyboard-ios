@@ -21,6 +21,15 @@ enum TextSourceKind: Equatable {
 enum PromptTarget: Equatable { case ai, reply, ask }
 /// Extra chip row under the AI tools (Tone Changer tones, Translate languages).
 enum ToolPicker: Equatable { case none, tone, translate }
+/// The single straight row that replaces the predictions when the logo is tapped.
+enum ToolRow: Equatable { case none, tools, tones, languages, synonyms, replyStyles }
+/// One pill in the tool row: the Feature Order tools plus Summarize.
+enum MenuItem: Hashable, Identifiable {
+    case tool(AITool), summarize
+    var id: String { switch self { case .tool(let t): return t.rawValue; case .summarize: return "summarize" } }
+    var title: String { switch self { case .tool(let t): return t.title; case .summarize: return "Summarize" } }
+    var icon: String { switch self { case .tool(let t): return t.icon; case .summarize: return "text.badge.minus" } }
+}
 
 struct ReplyCard: Identifiable, Equatable {
     let id: String
@@ -117,6 +126,7 @@ final class UIState: ObservableObject {
     @Published var undoVisible = false
     @Published var undoLabel = "Undo"
     @Published var undoIsFixed = false
+    @Published var toolRow: ToolRow = .none
 }
 
 
@@ -135,7 +145,6 @@ final class DictationState: ObservableObject {
     }
     @Published var onDevice = false
     /// Finished transcript waiting for Insert (already repaired / cleaned).
-    @Published var readyText = ""
 
     func reset() {
         phase = .starting
@@ -197,6 +206,9 @@ final class KeyboardModel: KeyGridDelegate, EmojiPanelDelegate {
     // cached settings (read once per appearance, not per keystroke)
     private var sHaptics = true, sSound = false, sAutocorrect = true, sAutoCap = true, sDoubleSpace = true, sLive = true, sTone = true
     private var sAutoGrammar = true
+    private var sVoiceNigerian = false
+    /// Characters typed on these keys in this field (cheap counter; tells sparkle "your draft" from pasted text).
+    private var typedChars = 0
     private var sTheme: AppTheme = .system
     private var sBold = true
     private var sUpper = true
@@ -215,9 +227,12 @@ final class KeyboardModel: KeyGridDelegate, EmojiPanelDelegate {
         sLive = store.liveChecks
         sTone = store.showTone
         sAutoGrammar = store.autoGrammar
+        typedChars = 0
         ui.autoGrammarOn = store.autoGrammar
-        ui.voiceMode = store.voiceMode
-        dict.voiceMode = store.voiceMode
+        let vm = store.voiceMode
+        sVoiceNigerian = vm == .nigerian
+        if ui.voiceMode != vm { ui.voiceMode = vm }
+        if dict.voiceMode != vm { dict.voiceMode = vm }
         sTheme = store.theme
         sBold = store.boldKeys
         sKeySize = store.keySize
@@ -326,6 +341,7 @@ final class KeyboardModel: KeyGridDelegate, EmojiPanelDelegate {
     }
     func setVoiceMode(_ mode: VoiceMode) {
         store.voiceMode = mode
+        sVoiceNigerian = mode == .nigerian
         ui.voiceMode = mode
         dict.voiceMode = mode
     }
@@ -613,6 +629,7 @@ final class KeyboardModel: KeyGridDelegate, EmojiPanelDelegate {
         guard proxy != nil else { return }
         dismissUndoIfTyping()
         armVoiceEditWatch()
+        typedChars &+= s.count
         let isBoundary = s == " " || s == "\n" || (s.count == 1 && ".,!?;:".contains(s))
         var lateWord: String?
         if isBoundary && sAutocorrect && fieldAutocorrectOK {
@@ -1358,6 +1375,7 @@ final class KeyboardModel: KeyGridDelegate, EmojiPanelDelegate {
 
     func closePanel() {
         if ui.panel == .dictation { cancelDictation(); return }
+        if ui.toolRow != .none && ui.toolRow != .tools { ui.toolRow = .tools }
         setPanel(.none)
         scheduleCheck()
     }
@@ -1570,7 +1588,10 @@ final class KeyboardModel: KeyGridDelegate, EmojiPanelDelegate {
             await MainActor.run {
                 state.busy = false
                 let list = out.map { AITask.parseSynonyms($0.text, excluding: word) } ?? []
-                if list.isEmpty { state.errorText = "No synonyms found for “\(word)”." } else { state.synonymResults = list }
+                if list.isEmpty { state.errorText = "No synonyms found for “\(word)”." } else {
+                    state.synonymResults = list
+                    if state.toolRow != .none { state.toolRow = .synonyms }
+                }
             }
         }
     }
@@ -2111,28 +2132,38 @@ final class KeyboardModel: KeyGridDelegate, EmojiPanelDelegate {
     func startDictation() {
         dictation?.cancel()
         dict.reset()
+        resetLive()
+        ui.toolRow = .none
         setPanel(.dictation)
         guard let c = controller else { return }
         store.recordKeyboardStatus(fullAccess: c.hasFullAccess)
         guard c.hasFullAccess else {
             store.keyboardMicLog = "Step 1 Full Access: NO (hasFullAccess = false)"
             dict.phase = .error(.needsFullAccess)
+            controller?.layoutForState()
             return
         }
+        // Speech + the hidden web view are created only here, on a mic tap — never at keyboard launch.
         let cap: WebAudioCapture
         if let existing = webCapture { cap = existing } else { cap = WebAudioCapture(); webCapture = cap }
         let d = KeyboardDictation(capture: cap, host: c.view)
         dictation = d
         let state = dict
+        let before = proxy?.documentContextBeforeInput ?? ""
+        livePrefix = (before.last.map { !$0.isWhitespace } ?? false) ? " " : ""
         d.onStarted = { onDevice in
             state.onDevice = onDevice
             withAnimation(.easeOut(duration: 0.2)) { state.phase = .listening }
         }
-        d.onText = { t in state.transcript = t }
+        d.onText = { [weak self] t in
+            state.transcript = t
+            self?.writeLive(t)
+        }
         d.onLevel = { l in state.push(l) }
         d.onError = { [weak self] e in
             state.phase = .error(e)
             self?.dictation = nil
+            self?.controller?.layoutForState()
         }
         d.onAutoFinish { [weak self] text in self?.dictationFinished(text) }
         d.start()
@@ -2144,24 +2175,67 @@ final class KeyboardModel: KeyGridDelegate, EmojiPanelDelegate {
         d.stop { [weak self] text in self?.dictationFinished(text) }
     }
 
+    // MARK: Live voice typing into the host field
+
+    /// What this dictation has written into the field so far (without the leading space).
+    private var liveWritten = ""
+    private var livePrefix = ""
+    private var liveBroken = false
+
+    private func resetLive() {
+        liveWritten = ""
+        livePrefix = ""
+        liveBroken = false
+    }
+
+    /// Replace the previous partial with `text`, touching only the changed tail (like iPhone dictation).
+    private func writeLive(_ raw: String) {
+        guard !liveBroken, let p = proxy else { return }
+        let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty || !liveWritten.isEmpty else { return }
+        let old = liveWritten.isEmpty ? "" : livePrefix + liveWritten
+        let new = text.isEmpty ? "" : livePrefix + text
+        if !old.isEmpty {
+            let before = p.documentContextBeforeInput ?? ""
+            // The user moved the cursor or typed: stop rewriting; the final text is inserted at the cursor.
+            if !before.hasSuffix(String(old.suffix(min(old.count, 40)))) { liveBroken = true; return }
+        }
+        let common = zip(old, new).prefix(while: { $0.0 == $0.1 }).count
+        let drop = old.count - common
+        for _ in 0..<drop { p.deleteBackward() }
+        let add = String(new.dropFirst(common))
+        if !add.isEmpty { p.insertText(add) }
+        liveWritten = text
+        lastOwnEdit = CACurrentMediaTime()
+    }
+
     private func dictationFinished(_ text: String) {
         dictation = nil
         let raw = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !raw.isEmpty else { setPanel(.none); return }
-        dict.phase = .finishing
-        dict.readyText = ""
+        guard !raw.isEmpty else { resetLive(); setPanel(.none); return }
+        writeLive(raw)                       // make sure the last words are in the field
         let mode = store.voiceMode
         let allow = controller?.hasFullAccess ?? false
         let polish = dict.polish
+        setPanel(.none)
         Task { [weak self] in
             let prepared = await self?.prepareTranscript(raw, mode: mode, polish: polish, allowNetwork: allow) ?? raw
             await MainActor.run {
                 guard let self = self else { return }
-                self.dict.readyText = prepared
-                self.dict.transcript = prepared
-                self.dict.phase = .listening
-                self.setPanel(.dictation)
-                self.showToast(mode == .nigerian ? "Voice ready — Insert keeps your words" : "Voice ready — Insert")
+                if self.liveBroken || self.liveWritten.isEmpty {
+                    self.insertSmart(prepared)
+                } else {
+                    self.writeLive(prepared)          // processed text replaces the live words in place
+                    if self.liveBroken { self.insertSmart(prepared) }
+                }
+                self.store.updateVoiceMemory { $0.noteUsed(prepared) }
+                self.lastVoiceInsert = (prepared, CACurrentMediaTime())
+                self.resetLive()
+                self.dict.reset()
+                self.syncContext()
+                self.updateAutoShift()
+                self.scheduleCheck()
+                self.armVoiceEditWatch()
             }
         }
     }
@@ -2181,6 +2255,7 @@ final class KeyboardModel: KeyGridDelegate, EmojiPanelDelegate {
         dictation?.cancel()
         dictation = nil
         dict.reset()
+        resetLive()                         // words already typed live stay in the field
         setPanel(.none)
     }
 
@@ -2219,20 +2294,62 @@ final class KeyboardModel: KeyGridDelegate, EmojiPanelDelegate {
         openApp("dictate")
     }
 
+    /// Logo tap: show or hide the straight tool row in place of the predictions.
     func toggleAIMenu() {
         gridFeedback()
-        if ui.panel == .menu { setPanel(.none); return }
-        if ui.panel == .dictation { cancelDictation() }
-        setPanel(.menu)
+        if ui.toolRow != .none {
+            ui.toolRow = .none
+            if ui.panel == .menu { setPanel(.none) }
+            return
+        }
+        if ui.panel == .dictation { finishDictation() }
+        if ui.panel == .settings || ui.panel == .issues { setPanel(.none) }
+        ui.toolRow = .tools
+    }
+
+    var menuItems: [MenuItem] { ui.toolOrder.map { MenuItem.tool($0) } + [.summarize] }
+
+    func backToTools() { gridFeedback(); ui.toolRow = .tools }
+
+    func chooseMenuItem(_ m: MenuItem) {
+        switch m {
+        case .summarize:
+            gridFeedback()
+            ui.activeTool = nil
+            run(.summarize)
+        case .tool(let t): chooseMenuTool(t)
+        }
     }
 
     func chooseMenuTool(_ t: AITool) {
-        if t == .reply { openReply(); return }
-        ui.tab = .ai
+        gridFeedback()
         ui.errorText = nil
-        setPanel(.assistant)
-        useTool(t)
+        switch t {
+        case .reply:
+            ui.toolRow = .replyStyles
+            if ui.panel != .reply { setPanel(.reply); prepareReplyPanel() }
+        case .toneChanger:
+            ui.activeTool = t
+            ui.toolRow = .tones
+        case .translate:
+            ui.activeTool = t
+            ui.toolRow = .languages
+        case .findSynonyms:
+            useTool(t)
+            if ui.panel != .assistant { setPanel(.assistant) }
+            if !ui.synonymResults.isEmpty { ui.toolRow = .synonyms }
+        default:
+            useTool(t)
+        }
     }
+
+    func chooseTone(_ t: WritingTone) { changeTone(t) }
+    func pickSynonymFromRow(_ w: String) {
+        chooseSynonym(w)
+        ui.toolRow = .tools
+        if ui.panel == .assistant { setPanel(.none) }
+    }
+    func chooseLanguage(_ l: String) { translate(to: l) }
 
     private var lastSummary: (WriteAction, String, String)?
 
@@ -2357,45 +2474,72 @@ final class KeyboardModel: KeyGridDelegate, EmojiPanelDelegate {
     private var undoOriginal: String?
     private var undoSelectionOnly = false
 
+    private var sparkleRound = 0
+    private var sparkleJob: SparkleJob = .improve
+
+    /// Sparkle: the do-everything AI. Auto-picks the job for the field text and writes the result into the field.
+    /// Long → summarize; pasted incoming message → reply; your typed draft → fix & improve; else improve.
     func sparkleTapped() {
         gridFeedback()
-        if ui.panel == .dictation { cancelDictation() }
+        if ui.panel == .dictation { finishDictation() }
         if ui.panel != .none { setPanel(.none) }
+        ui.toolRow = .none
         let gathered = gatherField()
         let visible = gathered.text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !visible.isEmpty else {
             showToast("Type or paste some text in the message field first")
             return
         }
-        if sparkleOriginal == nil { sparkleOriginal = visible }
+        if sparkleOriginal == nil {
+            sparkleOriginal = visible
+            sparkleRound = 0
+            sparkleJob = SparkleJob.pick(visible, typedByUser: typedChars * 2 >= visible.count)
+        } else {
+            sparkleRound += 1
+        }
         let source = sparkleOriginal ?? visible
-        let long = source.count >= 280 || source.split(whereSeparator: { $0 == "\n" }).count >= 5
-        let action: WriteAction = long ? .summarize : .improve
-        if undoOriginal == nil { undoOriginal = visible }
+        if undoOriginal == nil { undoOriginal = source }
         undoSelectionOnly = gathered.selected
         sparkleSelectionOnly = gathered.selected
         sparkleWritten = ""
         ui.sparkleBusy = true
-        ui.undoVisible = false
-        controller?.layoutForState()
+        let job = sparkleJob
+        let action: WriteAction
+        var extra: String
+        switch job {
+        case .summarize:
+            action = .summarize
+            extra = "Summarize it clearly and briefly."
+        case .reply:
+            action = .reply
+            extra = "Write only the reply message, ready to send."
+        case .fixAndImprove:
+            action = .improve
+            extra = "This is my own draft. Fix grammar and spelling, then improve clarity and flow. Keep my meaning, voice and language. Do not answer it or add new content."
+        case .improve:
+            action = .improve
+            extra = "Improve clarity and flow and fix any mistakes. Keep the meaning, voice and language."
+        }
+        if sparkleRound > 0 { extra += " Give a different version from before (variation \(sparkleRound + 1))." }
         let g = sparkleGen.next()
         let allow = controller?.hasFullAccess ?? false
         let state = ui
         Task { [weak self] in
             do {
-                _ = try await AIService.runStreaming(action, text: source, allowNetwork: allow) { chunk, _ in
+                _ = try await AIService.runStreaming(action, text: source, prompt: extra, allowNetwork: allow) { chunk, _ in
                     self?.writeSparkleChunk(chunk, gen: g)
                 }
                 await MainActor.run {
                     guard let self = self, self.sparkleGen.isCurrent(g) else { return }
                     state.sparkleBusy = false
-                    self.presentUndo(label: long ? "Summarized" : "Improved", isFixed: false)
+                    self.presentUndo(label: job.label, isFixed: false)
                 }
             } catch {
                 let msg = error.localizedDescription
                 await MainActor.run {
                     guard let self = self, self.sparkleGen.isCurrent(g) else { return }
                     state.sparkleBusy = false
+                    if self.sparkleWritten.isEmpty { self.undoOriginal = nil; self.sparkleOriginal = nil }
                     self.showToast(msg)
                 }
             }
@@ -2425,16 +2569,38 @@ final class KeyboardModel: KeyGridDelegate, EmojiPanelDelegate {
         lastOwnEdit = CACurrentMediaTime()
     }
 
+    /// Auto Grammar's last edit: the fixed text now at the end of the field, and what it replaced.
+    private var grammarUndo: (fixed: String, original: String)?
+    private var undoHideWork: DispatchWorkItem?
+
+    /// Undo lives in the bar (where the predictions are), so the keyboard height never jumps.
     func presentUndo(label: String, isFixed: Bool) {
         ui.undoLabel = label
         ui.undoIsFixed = isFixed
-        ui.undoVisible = undoOriginal != nil
-        controller?.layoutForState()
+        ui.undoVisible = undoOriginal != nil || grammarUndo != nil
+        undoHideWork?.cancel()
+        let w = DispatchWorkItem { [weak self] in
+            guard let self = self else { return }
+            if self.ui.undoIsFixed { self.grammarUndo = nil; self.ui.undoVisible = self.undoOriginal != nil }
+        }
+        undoHideWork = w
+        DispatchQueue.main.asyncAfter(deadline: .now() + (isFixed ? 2.5 : 30), execute: w)
     }
 
     func undoLastChange() {
         gridFeedback()
-        guard let orig = undoOriginal else { return }
+        if let g = grammarUndo, let p = proxy {
+            grammarUndo = nil
+            if (p.documentContextBeforeInput ?? "").hasSuffix(g.fixed) {
+                for _ in 0..<g.fixed.count { p.deleteBackward() }
+                p.insertText(g.original)
+                lastOwnEdit = CACurrentMediaTime()
+                syncContext()
+            }
+            ui.undoVisible = undoOriginal != nil
+            return
+        }
+        guard let orig = undoOriginal else { clearUndo(); return }
         sparkleGen.next()
         ui.sparkleBusy = false
         replaceField(with: orig, selectionOnly: undoSelectionOnly)
@@ -2446,17 +2612,19 @@ final class KeyboardModel: KeyGridDelegate, EmojiPanelDelegate {
 
     func clearUndo() {
         undoOriginal = nil
-        ui.undoVisible = false
-        controller?.layoutForState()
+        grammarUndo = nil
+        if ui.undoVisible { ui.undoVisible = false }
     }
 
+    /// Per keystroke: just flag checks, no layout and no proxy reads.
     func dismissUndoIfTyping() {
         if sparkleOriginal != nil { sparkleOriginal = nil }
-        if ui.undoVisible || undoOriginal != nil { clearUndo() }
+        if undoOriginal != nil, !ui.sparkleBusy { clearUndo() }
     }
 
     func applyPreviewResult() {
         gridFeedback()
+        ui.toolRow = .none
         if ui.panel == .reply {
             let t = ui.replyText.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !t.isEmpty else { return }
@@ -2465,7 +2633,13 @@ final class KeyboardModel: KeyGridDelegate, EmojiPanelDelegate {
             return
         }
         if let r = ui.result, !r.isEmpty {
-            replaceWithResult()
+            if ui.activeTool == .continueText || ui.activeTool == .askAI {
+                insertSmart(r)
+                ui.result = nil
+                setPanel(.none)
+            } else {
+                replaceWithResult()
+            }
             return
         }
         if !ui.summaryText.isEmpty { replaceSummary() }
@@ -2490,19 +2664,6 @@ final class KeyboardModel: KeyGridDelegate, EmojiPanelDelegate {
             }
             return out
         }
-    }
-
-    func insertReadyTranscript() {
-        gridFeedback()
-        let t = dict.readyText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !t.isEmpty else { return }
-        insertSmart(t)
-        store.updateVoiceMemory { $0.noteUsed(t) }
-        lastVoiceInsert = (t, CACurrentMediaTime())
-        dict.readyText = ""
-        dict.reset()
-        setPanel(.none)
-        armVoiceEditWatch()
     }
 
     func armVoiceEditWatch() {
@@ -2542,78 +2703,62 @@ final class KeyboardModel: KeyGridDelegate, EmojiPanelDelegate {
     private let grammarGen = Generation()
     private var grammarWork: DispatchWorkItem?
 
+    /// Called after every key, so it must be nearly free: no proxy IPC, no disk. Only sentence ends / spaces arm it.
     func scheduleAutoGrammar(after typed: String) {
-        guard sAutoGrammar, store.voiceMode != .nigerian else { return }
-        grammarWork?.cancel()
-        let before = proxy?.documentContextBeforeInput ?? ""
-        let last = typed.last ?? before.last
-        let terminator = last.map { ".!?\n".contains($0) } ?? false
+        guard sAutoGrammar, !sVoiceNigerian, let last = typed.last else { return }
+        let terminator = ".!?\n".contains(last)
         let space = last == " "
         guard terminator || space else { return }
+        grammarWork?.cancel()
         let idle = space && !terminator
-        guard AutoGrammar.targetSentence(beforeCursor: before, idleAfterSpace: idle) != nil else { return }
-        let delay: TimeInterval = terminator ? 0.15 : 1.2
-        let snap = before
+        let snap = String(ctx.suffix(600))
         let g = grammarGen.next()
-        let work = DispatchWorkItem { [weak self] in
-            self?.runAutoGrammar(snapshot: snap, idle: idle, gen: g)
-        }
+        let work = DispatchWorkItem { [weak self] in self?.runAutoGrammar(snapshot: snap, idle: idle, gen: g) }
         grammarWork = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+        DispatchQueue.main.asyncAfter(deadline: .now() + (terminator ? 0.15 : 1.2), execute: work)
     }
 
     private func runAutoGrammar(snapshot: String, idle: Bool, gen: Int) {
-        guard sAutoGrammar, store.voiceMode != .nigerian, grammarGen.isCurrent(gen) else { return }
-        let current = proxy?.documentContextBeforeInput ?? ""
-        guard current == snapshot else { return }
+        guard sAutoGrammar, !sVoiceNigerian, grammarGen.isCurrent(gen) else { return }
+        guard String(ctx.suffix(600)) == snapshot else { return }      // typing moved on
         bgQueue.async { [weak self] in
             guard let self = self else { return }
             guard let target = AutoGrammar.targetSentence(beforeCursor: snapshot, idleAfterSpace: idle) else { return }
             if PidginEnglish.looksLikePidgin(target.text) { return }
-            let fixedSent = AutoGrammar.correct(target.text, addEndPunctuation: target.addPunct)
-            let newSent: String
-            if AutoGrammar.isConservativeChange(target.text, fixedSent) {
-                newSent = fixedSent
-            } else if fixedSent == target.text {
-                newSent = target.text
-            } else {
-                return
-            }
-            let offlineChanged = newSent != target.text
-            let apply: (String) -> Void = { sent in
+            let fixed = AutoGrammar.correct(target.text, addEndPunctuation: target.addPunct)
+            if fixed != target.text {
+                guard AutoGrammar.isConservativeChange(target.text, fixed) else { return }
                 DispatchQueue.main.async {
-                    self.applyAutoGrammar(snapshot: snapshot, sentence: target.text, trailing: target.trailing, replacement: sent, gen: gen)
+                    self.applyAutoGrammar(snapshot: snapshot, sentence: target.text, trailing: target.trailing, replacement: fixed, gen: gen)
                 }
-            }
-            if offlineChanged {
-                apply(newSent)
                 return
             }
-            // Optional on-device pass only when offline made no change, and only if conservative.
-            if AIService.onDeviceAvailable {
-                Task {
-                    let out = try? await AIService.run(.fixGrammar, text: target.text, allowNetwork: false)
-                    let cand = out?.text.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                    guard !cand.isEmpty, AutoGrammar.isConservativeChange(target.text, cand) else { return }
-                    apply(cand)
+            guard AIService.onDeviceAvailable else { return }
+            Task {
+                let out = try? await AIService.run(.fixGrammar, text: target.text, allowNetwork: false)
+                let cand = out?.text.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                guard !cand.isEmpty, cand != target.text, AutoGrammar.isConservativeChange(target.text, cand),
+                      !PidginEnglish.looksLikePidgin(cand) else { return }
+                DispatchQueue.main.async {
+                    self.applyAutoGrammar(snapshot: snapshot, sentence: target.text, trailing: target.trailing, replacement: cand, gen: gen)
                 }
             }
         }
     }
 
     private func applyAutoGrammar(snapshot: String, sentence: String, trailing: String, replacement: String, gen: Int) {
-        guard sAutoGrammar, grammarGen.isCurrent(gen), let p = proxy else { return }
+        guard sAutoGrammar, grammarGen.isCurrent(gen), let p = proxy, replacement != sentence else { return }
+        guard String(ctx.suffix(600)) == snapshot else { return }
         let now = p.documentContextBeforeInput ?? ""
-        guard now == snapshot else { return }
-        guard replacement != sentence else { return }
+        guard now.hasSuffix(sentence + trailing) else { return }
         // Delete the sentence + trailing whitespace (cursor is at the end of snapshot).
         let drop = sentence + trailing
         for _ in 0..<drop.count { p.deleteBackward() }
         p.insertText(replacement + trailing)
         lastOwnEdit = CACurrentMediaTime()
         syncContext()
-        undoOriginal = snapshot
-        undoSelectionOnly = false
+        grammarUndo = (fixed: replacement + trailing, original: sentence + trailing)
+        undoOriginal = nil
         presentUndo(label: "Fixed", isFixed: true)
     }
 }

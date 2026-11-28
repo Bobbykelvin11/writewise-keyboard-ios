@@ -74,7 +74,8 @@ final class KeyboardDictation {
     private var lastLevel: CFTimeInterval = 0
     private(set) var log: [String] = []
     /// Pidgin phrases, My words, My Voice and the personal dictionary help the recognizer.
-    private var contextual: [String] { Self.recognizerHints(SharedStore.shared) }
+    /// Built once per dictation, on first use (never at keyboard launch, never per recognition restart).
+    private lazy var contextual: [String] = Self.recognizerHints(SharedStore.shared)
 
     /// Nigerian English first (en-NG), then US English, then the system locale.
     static func preferredRecognizer() -> SFSpeechRecognizer? {

@@ -15,15 +15,20 @@ final class KeyboardViewController: UIInputViewController {
 
     static let toolbarHeight: CGFloat = 54
     static let promptHeight: CGFloat = 46
-    /// Compact undo / Fixed chip.
-    static let stripCompact: CGFloat = 52
-    /// Menu, previews, voice transcript, settings — above the keys, not a full-screen panel.
+    /// Slim line above the keys: tool preview + Apply, Undo / Fixed chip, voice error.
+    static let stripSlim: CGFloat = 56
+    /// Settings and writing issues (opened by long-press / explicitly), still above visible keys.
     static let stripContent: CGFloat = 136
 
-    static func stripHeight(panel: KBPanel, promptFocused: Bool, undoVisible: Bool) -> CGFloat {
+    /// Pure function: how tall the strip between the bar and the keys is. 0 for normal typing.
+    static func stripHeight(panel: KBPanel, promptFocused: Bool, undoVisible: Bool, dictationError: Bool) -> CGFloat {
         if promptFocused { return 0 }
-        if panel != .none { return stripContent }
-        return undoVisible ? stripCompact : 0
+        switch panel {
+        case .settings, .issues: return stripContent
+        case .assistant, .reply, .summary: return stripSlim
+        case .dictation: return dictationError ? stripSlim : 0
+        case .menu, .none: return 0      // Undo / Fixed show in the bar, so height never jumps
+        }
     }
 
     override func viewDidLoad() {
@@ -68,8 +73,8 @@ final class KeyboardViewController: UIInputViewController {
             grid.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             grid.trailingAnchor.constraint(equalTo: view.trailingAnchor),
             gridHeightC,
-            overlayHost.view.topAnchor.constraint(equalTo: topHost.view.bottomAnchor),
-            overlayHost.view.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+            overlayHost.view.topAnchor.constraint(equalTo: grid.topAnchor),
+            overlayHost.view.bottomAnchor.constraint(equalTo: grid.bottomAnchor),
             overlayHost.view.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             overlayHost.view.trailingAnchor.constraint(equalTo: view.trailingAnchor),
             totalHeight,
@@ -77,26 +82,21 @@ final class KeyboardViewController: UIInputViewController {
         grid.apply(theme: KeyTheme(dark: false))
     }
 
-    /// Only called when panels / prompt / the action strip change, never per keystroke.
-    /// Keys always stay visible: AI, menu, voice and undo live in a modest strip above the grid.
+    /// Only called when panels / prompt / the strip change, never per keystroke.
+    /// 1.11.1 startup path: set the constants, no animated superview layout (that ran during
+    /// viewWillAppear in 1.11.2 and forced the system keyboard host to lay out before it was ready).
     func layoutForState() {
+        guard isViewLoaded, topHeight != nil, totalHeight != nil else { return }
         let ui = model.ui
-        let strip = Self.stripHeight(panel: ui.panel, promptFocused: ui.promptFocused, undoVisible: ui.undoVisible)
+        var dictErr = false
+        if case .error = model.dict.phase { dictErr = true }
+        let strip = Self.stripHeight(panel: ui.panel, promptFocused: ui.promptFocused, undoVisible: ui.undoVisible, dictationError: dictErr)
         let top = Self.toolbarHeight + (ui.promptFocused ? Self.promptHeight : 0) + strip
-        let total = top + gridHeight
-        if topHeight.constant != top || totalHeight.constant != total {
+        if topHeight.constant != top {
             topHeight.constant = top
-            totalHeight.constant = total
-            UIView.animate(withDuration: 0.22, delay: 0, options: [.curveEaseInOut, .allowUserInteraction, .beginFromCurrentState]) {
-                self.view.superview?.layoutIfNeeded()
-                self.view.layoutIfNeeded()
-            }
+            totalHeight.constant = top + gridHeight
         }
-        // Never cover the keys with the old full-height overlay.
-        if let ov = overlayHost.view, !ov.isHidden {
-            ov.isHidden = true
-            ov.alpha = 1
-        }
+        if let ov = overlayHost?.view, !ov.isHidden { ov.isHidden = true }
     }
 
     /// Normal 224 / Large 240 / Extra large 260 pt of keys (+ the 54 pt suggestion bar).
@@ -104,7 +104,7 @@ final class KeyboardViewController: UIInputViewController {
         guard isViewLoaded, gridHeightC != nil, h != gridHeight else { return }
         gridHeight = h
         gridHeightC.constant = h
-        layoutForState()
+        totalHeight.constant = topHeight.constant + h
         grid.setNeedsLayout()
     }
 
@@ -135,16 +135,10 @@ final class KeyboardViewController: UIInputViewController {
         }
     }
 
-    override func viewWillTransition(to size: CGSize, with coordinator: UIViewControllerTransitionCoordinator) {
-        super.viewWillTransition(to: size, with: coordinator)
-        coordinator.animate(alongsideTransition: { _ in self.layoutForState() })
-    }
-
     override func viewWillAppear(_ animated: Bool) {
         super.viewWillAppear(animated)
         model.willAppear()
         model.checkPendingDictation()
-        layoutForState()
     }
 
     override func viewDidAppear(_ animated: Bool) {
