@@ -45,7 +45,7 @@ struct ToolbarView: View {
     }
 
     var body: some View {
-        HStack(spacing: 6) {
+        HStack(spacing: 4) {
             Button(action: model.toggleIssues) { badge }
                 .buttonStyle(PressScale())
 
@@ -58,6 +58,9 @@ struct ToolbarView: View {
             }
             ToolIcon(system: "sparkles", active: ui.panel == .assistant && ui.tab == .ai, pal: pal) {
                 model.openAssistant(.ai)
+            }
+            ToolIcon(system: "arrowshape.turn.up.left.fill", active: ui.panel == .reply, pal: pal) {
+                model.openReply()
             }
             ToolIcon(system: ui.panel == .dictation ? "checkmark" : "mic.fill", active: ui.panel == .dictation, pal: pal) {
                 model.micTapped()
@@ -158,11 +161,11 @@ struct ToolIcon: View {
     var body: some View {
         Button(action: action) {
             Image(systemName: system)
-                .font(.system(size: 16, weight: .semibold))
+                .font(.system(size: 16, weight: .bold))
                 .foregroundColor(active ? .white : Brand.accent)
                 .frame(width: 30, height: 30)
                 .background(Circle().fill(active ? Brand.accent : Color.clear))
-                .frame(width: 34, height: 34)
+                .frame(width: 32, height: 34)
                 .contentShape(Rectangle())
         }
         .buttonStyle(PressScale())
@@ -249,11 +252,91 @@ struct OverlayView: View {
             case .issues: IssuesPanel(model: model, ui: ui, pal: pal)
             case .assistant: AssistantPanel(model: model, ui: ui, pal: pal)
             case .dictation: DictationOverlay(model: model, dict: dict, pal: pal)
+            case .reply: ReplyPanel(model: model, ui: ui, pal: pal)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(pal.background)
         .environment(\.colorScheme, ui.isDark ? .dark : .light)
+    }
+}
+
+// MARK: AI Reply panel (3 options, tap to insert)
+
+struct ReplyPanel: View {
+    let model: KeyboardModel
+    @ObservedObject var ui: UIState
+    let pal: Palette
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                Image(systemName: "arrowshape.turn.up.left.fill").font(.system(size: 13, weight: .bold)).foregroundColor(Brand.accent)
+                Text(ui.replySource.isEmpty ? "AI Reply" : "Replying to: “\(ui.replySource)”")
+                    .font(.system(size: 12, weight: .medium)).foregroundColor(pal.subtle).lineLimit(1)
+                Spacer(minLength: 4)
+                Button(action: model.generateReplies) {
+                    Label("Regenerate", systemImage: "arrow.clockwise")
+                        .font(.system(size: 12, weight: .semibold))
+                        .padding(.horizontal, 9).padding(.vertical, 5)
+                        .background(Capsule().fill(Brand.accent.opacity(0.14)))
+                        .foregroundColor(Brand.accent)
+                }.buttonStyle(PressScale()).disabled(ui.replyBusy)
+                Button(action: model.closePanel) {
+                    Image(systemName: "xmark.circle.fill").font(.system(size: 20)).foregroundColor(pal.subtle)
+                }.buttonStyle(PressScale())
+            }
+            if let e = ui.replyError {
+                Spacer(minLength: 0)
+                HStack(spacing: 8) {
+                    Image(systemName: "doc.on.clipboard").font(.system(size: 22)).foregroundColor(Brand.accent)
+                    Text(e).font(.system(size: 13, weight: .medium)).foregroundColor(pal.text)
+                }
+                .frame(maxWidth: .infinity)
+                Spacer(minLength: 0)
+            } else {
+                ScrollView(showsIndicators: false) {
+                    VStack(spacing: 6) {
+                        ForEach(ui.replies) { card in
+                            Button { model.insertReply(card) } label: {
+                                HStack(alignment: .top, spacing: 8) {
+                                    VStack(spacing: 2) {
+                                        Image(systemName: card.icon).font(.system(size: 13, weight: .bold))
+                                        Text(card.title).font(.system(size: 9, weight: .bold))
+                                    }
+                                    .foregroundColor(Brand.accent)
+                                    .frame(width: 66)
+                                    if card.text.isEmpty {
+                                        HStack(spacing: 6) {
+                                            ProgressView().scaleEffect(0.7)
+                                            Text("Writing…").font(.system(size: 14)).foregroundColor(pal.subtle)
+                                        }
+                                        Spacer(minLength: 0)
+                                    } else {
+                                        Text(card.text)
+                                            .font(.system(size: 14, weight: .medium))
+                                            .foregroundColor(pal.text)
+                                            .multilineTextAlignment(.leading)
+                                            .frame(maxWidth: .infinity, alignment: .leading)
+                                            .fixedSize(horizontal: false, vertical: true)
+                                    }
+                                }
+                                .padding(.horizontal, 8).padding(.vertical, 8)
+                                .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(pal.card)
+                                    .shadow(color: pal.cardShadow, radius: 1, y: 1))
+                            }
+                            .buttonStyle(PressScale())
+                            .disabled(card.text.isEmpty)
+                        }
+                    }
+                }
+                if !ui.replyEngine.isEmpty {
+                    Text("\(ui.replyEngine) · from the \(ui.replyFrom) · tap a reply to insert")
+                        .font(.system(size: 10)).foregroundColor(pal.subtle).lineLimit(1)
+                }
+            }
+        }
+        .padding(8)
     }
 }
 

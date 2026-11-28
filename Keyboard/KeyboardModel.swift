@@ -1,7 +1,14 @@
 import UIKit
 import SwiftUI
 
-enum KBPanel: Equatable { case none, issues, assistant, dictation }
+enum KBPanel: Equatable { case none, issues, assistant, dictation, reply }
+
+struct ReplyCard: Identifiable, Equatable {
+    let id: String
+    let title: String
+    let icon: String
+    var text: String
+}
 enum AssistantTab: Hashable { case rewrite, ai }
 
 /// State the SwiftUI toolbar / panels observe. Typing does NOT touch this
@@ -24,6 +31,13 @@ final class UIState: ObservableObject {
     @Published var isDark = false
     @Published var fullAccess = false
     @Published var toast: String?
+    // AI Reply
+    @Published var replies: [ReplyCard] = []
+    @Published var replyBusy = false
+    @Published var replyEngine = ""
+    @Published var replySource = ""
+    @Published var replyFrom = ""
+    @Published var replyError: String?
 }
 
 final class DictationState: ObservableObject {
@@ -107,6 +121,7 @@ final class KeyboardModel: KeyGridDelegate {
         haptic.prepare()
         bgQueue.async { Lexicon.shared.ensureLoaded() }
         if let c = controller { store.recordKeyboardStatus(fullAccess: c.hasFullAccess) }
+        syncContext()
         refreshEnvironment()
         scheduleCheck(delay: 0.05)
     }
@@ -135,6 +150,8 @@ final class KeyboardModel: KeyGridDelegate {
         default: title = "return"
         }
         if ui.promptFocused { title = "write" }
+        fieldAutocorrectOK = autocorrectAllowed(c.textDocumentProxy)
+        if let a = c.textDocumentProxy.autocapitalizationType { fieldAutocapOff = a == UITextAutocapitalizationType.none } else { fieldAutocapOff = false }
         grid?.configure(showGlobe: c.needsInputModeSwitchKey, returnTitle: title, returnAccent: title != "return")
         updateAutoShift()
     }
@@ -157,7 +174,44 @@ final class KeyboardModel: KeyGridDelegate {
         DispatchQueue.main.asyncAfter(deadline: .now() + seconds, execute: w)
     }
 
-    // MARK: Grid delegate (hot path, keep it cheap)
+    // MARK: Cached context (no textDocumentProxy reads on the key path)
+
+    /// Text before the cursor, kept in sync by our own edits; re-read from the host only when
+    /// the host changes it (cursor moved, app edited) or after a typing pause.
+    private var ctx = ""
+    private var lastOwnEdit: CFTimeInterval = 0
+    private var fieldAutocorrectOK = true
+    private var fieldAutocapOff = false
+    private let fixQueue = DispatchQueue(label: "writewise.latefix", qos: .userInteractive)
+    private let fixEngine = GrammarEngine()                 // fixQueue only
+
+    func syncContext() {
+        ctx = String((proxy?.documentContextBeforeInput ?? "").suffix(800))
+    }
+
+    /// Called from textDidChange/selectionDidChange. Ignores the echo of our own keystrokes.
+    func hostTextChanged() {
+        guard CACurrentMediaTime() - lastOwnEdit > 0.3 else { return }
+        syncContext()
+        refreshEnvironment()
+        scheduleCheck()
+    }
+
+    private func ins(_ s: String) {
+        proxy?.insertText(s)
+        ctx += s
+        if ctx.utf16.count > 1600 { ctx = String(ctx.suffix(800)) }
+        lastOwnEdit = CACurrentMediaTime()
+    }
+
+    private func del(_ n: Int = 1) {
+        guard n > 0 else { return }
+        for _ in 0..<n { proxy?.deleteBackward() }
+        ctx.removeLast(min(n, ctx.count))
+        lastOwnEdit = CACurrentMediaTime()
+    }
+
+    // MARK: Grid delegate (hot path: only text insertion + shift state)
 
     func gridInsert(_ s: String) {
         if ui.promptFocused {
@@ -165,21 +219,23 @@ final class KeyboardModel: KeyGridDelegate {
             if shift == .on { setShift(.off) }
             return
         }
-        guard let p = proxy else { return }
+        guard proxy != nil else { return }
         let isBoundary = s == " " || s == "\n" || (s.count == 1 && ".,!?;:".contains(s))
-        if isBoundary && sAutocorrect {
-            applyAutocorrectBeforeBoundary(p)
+        var lateWord: String?
+        if isBoundary && sAutocorrect && fieldAutocorrectOK {
+            lateWord = applyCachedAutocorrect()
         } else if !isBoundary {
             lastAutocorrect = nil
         }
-        p.insertText(s)
+        let prevIsDigit = ctx.last?.isNumber ?? false
+        ins(s)
         if shift == .on { setShift(.off) }
         if page != .letters {
             // like iOS: 123/#+= go back to letters after space or sentence punctuation
-            let prevIsDigit = (p.documentContextBeforeInput?.dropLast().last?.isNumber) ?? false
             if s == " " || s == "'" || s == "!" || s == "?" || s == "\"" || ((s == "." || s == ",") && !prevIsDigit) { setPage(.letters) }
         }
         if isBoundary { updateAutoShift() }
+        if let w = lateWord { autocorrectLate(word: w, boundary: s) }
         scheduleCheck()
     }
 
@@ -189,18 +245,17 @@ final class KeyboardModel: KeyGridDelegate {
             ui.prompt += s
             return
         }
-        proxy?.deleteBackward()
-        proxy?.insertText(s)
+        del(1)
+        ins(s)
         scheduleCheck()
     }
 
     func gridSpace() {
         let now = CACurrentMediaTime()
-        if !ui.promptFocused, sDoubleSpace, now - lastSpaceTap < 0.45, let p = proxy,
-           let before = p.documentContextBeforeInput, before.hasSuffix(" "), before.count >= 2,
-           let prev = before.dropLast().last, prev.isLetter || prev.isNumber {
-            p.deleteBackward()
-            p.insertText(". ")
+        if !ui.promptFocused, sDoubleSpace, now - lastSpaceTap < 0.45,
+           ctx.hasSuffix(" "), let prev = ctx.dropLast().last, prev.isLetter || prev.isNumber {
+            del(1)
+            ins(". ")
             lastSpaceTap = 0
             lastAutocorrect = nil
             updateAutoShift()
@@ -237,25 +292,44 @@ final class KeyboardModel: KeyGridDelegate {
         return (word, fix)
     }
 
-    private func applyAutocorrectBeforeBoundary(_ p: UITextDocumentProxy) {
-        guard autocorrectAllowed(p), let before = p.documentContextBeforeInput else { lastAutocorrect = nil; return }
-        let word = GrammarEngine.trailingWord(before)
-        let c: (word: String, fix: String)?
+    /// Uses the correction already worked out in the background. Never spell-checks here.
+    /// Returns the word when no background result exists yet (then autocorrectLate tries briefly).
+    private func applyCachedAutocorrect() -> String? {
+        let word = GrammarEngine.trailingWord(ctx)
+        guard !word.isEmpty else { lastAutocorrect = nil; return nil }
         if let cached = cachedCorrection, cached.word == word {
-            // already worked out in the background: no spell-check work on the main thread
-            c = cached.fix.map { (word, $0) }
-        } else {
-            c = KeyboardModel.pendingCorrection(engine: mainEngine, before: before, rejected: rejectedCorrections)
+            cachedCorrection = nil
+            if let fix = cached.fix, !rejectedCorrections.contains(word.lowercased()) {
+                del(word.count)
+                ins(fix)
+                lastAutocorrect = (word, fix)
+                if ui.correctionIndex != nil { ui.correctionIndex = nil }
+            } else {
+                lastAutocorrect = nil
+            }
+            return nil
         }
-        cachedCorrection = nil
-        guard let c = c, !rejectedCorrections.contains(c.word.lowercased()) else {
-            lastAutocorrect = nil
-            return
+        lastAutocorrect = nil
+        return word
+    }
+
+    /// The space is already typed; if the correction arrives within 150 ms (and nothing else was
+    /// typed) swap "word␣" for "fix␣", otherwise leave it.
+    private func autocorrectLate(word: String, boundary: String) {
+        let started = CACurrentMediaTime()
+        let expected = ctx
+        let before = String(ctx.dropLast(boundary.count))
+        let rejected = rejectedCorrections
+        let engine = fixEngine
+        fixQueue.async { [weak self] in
+            guard let c = KeyboardModel.pendingCorrection(engine: engine, before: before, rejected: rejected), c.word == word else { return }
+            DispatchQueue.main.async {
+                guard let self = self, CACurrentMediaTime() - started <= 0.15, self.ctx == expected else { return }
+                self.del(boundary.count + c.word.count)
+                self.ins(c.fix + boundary)
+                self.lastAutocorrect = (c.word, c.fix)
+            }
         }
-        for _ in 0..<c.word.count { p.deleteBackward() }
-        p.insertText(c.fix)
-        lastAutocorrect = (c.word, c.fix)
-        if ui.correctionIndex != nil { ui.correctionIndex = nil }
     }
 
     func gridDelete() {
@@ -263,18 +337,18 @@ final class KeyboardModel: KeyGridDelegate {
             if !ui.prompt.isEmpty { ui.prompt.removeLast() }
             return
         }
-        guard let p = proxy else { return }
-        if let ac = lastAutocorrect, let before = p.documentContextBeforeInput, let last = before.last,
-           last == " " || last == "\n" || ".,!?;:".contains(last), before.dropLast().hasSuffix(ac.corrected) {
-            for _ in 0..<(ac.corrected.count + 1) { p.deleteBackward() }
-            p.insertText(ac.original)
+        guard proxy != nil else { return }
+        if let ac = lastAutocorrect, let last = ctx.last,
+           last == " " || last == "\n" || ".,!?;:".contains(last), ctx.dropLast().hasSuffix(ac.corrected) {
+            del(ac.corrected.count + 1)
+            ins(ac.original)
             rejectedCorrections.insert(ac.original.lowercased())
             lastAutocorrect = nil
             scheduleCheck()
             return
         }
         lastAutocorrect = nil
-        p.deleteBackward()
+        del(1)
         updateAutoShift()
         scheduleCheck()
     }
@@ -287,19 +361,18 @@ final class KeyboardModel: KeyGridDelegate {
             ui.prompt = s
             return
         }
-        guard let p = proxy else { return }
+        guard proxy != nil else { return }
         lastAutocorrect = nil
-        let before = p.documentContextBeforeInput ?? ""
-        if before.isEmpty { p.deleteBackward(); return }
+        if ctx.isEmpty { proxy?.deleteBackward(); lastOwnEdit = CACurrentMediaTime(); return }
         var count = 0
-        var chars = Array(before)
+        var chars = Array(ctx.suffix(60))
         while let l = chars.last, l.isWhitespace { chars.removeLast(); count += 1 }
         if let l = chars.last, !(l.isLetter || l.isNumber) {
             count += 1
         } else {
             while let l = chars.last, l.isLetter || l.isNumber || l == "'" || l == "’" { chars.removeLast(); count += 1 }
         }
-        for _ in 0..<max(1, count) { p.deleteBackward() }
+        del(max(1, count))
         updateAutoShift()
         scheduleCheck()
     }
@@ -331,6 +404,7 @@ final class KeyboardModel: KeyGridDelegate {
     func gridMoveCursor(_ offset: Int) {
         guard !ui.promptFocused else { return }
         proxy?.adjustTextPosition(byCharacterOffset: offset)
+        lastOwnEdit = 0            // cursor moved: the next host/background read refreshes ctx
         lastAutocorrect = nil
         scheduleCheck()
     }
@@ -352,9 +426,8 @@ final class KeyboardModel: KeyGridDelegate {
             setShift(pr.isEmpty || pr.hasSuffix(". ") || pr.hasSuffix("? ") || pr.hasSuffix("! ") ? .on : .off)
             return
         }
-        guard sAutoCap, let p = proxy else { setShift(.off); return }
-        if let a = p.autocapitalizationType, a == UITextAutocapitalizationType.none { setShift(.off); return }
-        let before = p.documentContextBeforeInput ?? ""
+        guard sAutoCap, !fieldAutocapOff else { setShift(.off); return }
+        let before = ctx
         if before.isEmpty || before.hasSuffix("\n") { setShift(.on); return }
         if before.hasSuffix(" "), let last = before.trimmingCharacters(in: .whitespaces).last, ".!?".contains(last) {
             setShift(.on)
@@ -365,7 +438,7 @@ final class KeyboardModel: KeyGridDelegate {
 
     // MARK: Background checks (debounced 150 ms, stale work dropped)
 
-    func scheduleCheck(delay: Double = 0.15) {
+    func scheduleCheck(delay: Double = 0.1) {   // suggestion bar coalesced to <= 1 update / 100 ms
         pendingCheck?.cancel()
         let token = gen.next()
         let w = DispatchWorkItem { [weak self] in self?.runCheck(token) }
@@ -376,8 +449,9 @@ final class KeyboardModel: KeyGridDelegate {
     private func runCheck(_ token: Int) {
         guard gen.isCurrent(token), let p = proxy else { return }
         let before = String((p.documentContextBeforeInput ?? "").suffix(800))
+        ctx = before                      // typing paused: re-anchor the cached context to the host
         let live = sLive, toneOn = sTone
-        let correct = sAutocorrect && autocorrectAllowed(p)
+        let correct = sAutocorrect && fieldAutocorrectOK
         let rejected = rejectedCorrections
         let engine = bgEngine
         let g = gen
@@ -432,6 +506,7 @@ final class KeyboardModel: KeyGridDelegate {
         p.insertText(issue.replacement + tail)
         lastAutocorrect = nil
         withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) { ui.issues.removeAll { $0.id == issue.id } }
+        syncContext()
         scheduleCheck()
     }
 
@@ -443,6 +518,7 @@ final class KeyboardModel: KeyGridDelegate {
         let fixed = mainEngine.applyAll(ui.issues, to: contextSnapshot)
         replaceTail(old: contextSnapshot, new: fixed)
         withAnimation { ui.issues = [] }
+        syncContext()
         scheduleCheck()
     }
 
@@ -482,6 +558,7 @@ final class KeyboardModel: KeyGridDelegate {
         if literal { store.addWord(w); rejectedCorrections.insert(w.lowercased()) }
         lastAutocorrect = nil
         updateAutoShift()
+        syncContext()
         scheduleCheck()
     }
 
@@ -602,6 +679,7 @@ final class KeyboardModel: KeyGridDelegate {
         }
         ui.result = nil
         setPanel(.none)
+        syncContext()
         scheduleCheck()
     }
 
@@ -611,7 +689,81 @@ final class KeyboardModel: KeyGridDelegate {
         if let last = (p.documentContextBeforeInput ?? "").last, !last.isWhitespace { s = " " + s }
         p.insertText(s)
         updateAutoShift()
+        syncContext()
         scheduleCheck()
+    }
+
+    // MARK: AI Reply (3 options for the message you're answering)
+
+    private let replyGen = Generation()
+
+    func openReply() {
+        gridFeedback()
+        if ui.panel == .reply { setPanel(.none); return }
+        if ui.panel == .dictation { cancelDictation() }
+        setPanel(.reply)
+        generateReplies()
+    }
+
+    /// Keyboards can't read the chat: use the copied message (Full Access), else the text in the field.
+    private func replySourceText() -> (text: String, from: String) {
+        if controller?.hasFullAccess == true, UIPasteboard.general.hasStrings,
+           let s = UIPasteboard.general.string?.trimmingCharacters(in: .whitespacesAndNewlines), !s.isEmpty {
+            return (s, "copied message")
+        }
+        let field = ((proxy?.documentContextBeforeInput ?? "") + (proxy?.documentContextAfterInput ?? ""))
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if !field.isEmpty { return (field, "text in this field") }
+        return ("", "")
+    }
+
+    func generateReplies() {
+        let src = replySourceText()
+        ui.replySource = src.text
+        ui.replyFrom = src.from
+        guard !src.text.isEmpty else {
+            ui.replies = []
+            ui.replyBusy = false
+            ui.replyError = controller?.hasFullAccess == true
+                ? "Copy the message you want to answer (long-press it > Copy), then tap Reply."
+                : "Turn on Allow Full Access so WriteWise can read the message you copy, or type the message here."
+            return
+        }
+        ui.replyError = nil
+        ui.replyBusy = true
+        ui.replyEngine = ""
+        ui.replies = AIService.replyStyles.map { ReplyCard(id: $0.id, title: $0.title, icon: $0.icon, text: "") }
+        let g = replyGen.next()
+        let gen = replyGen
+        let state = ui
+        let allow = controller?.hasFullAccess ?? false
+        let message = String(src.text.prefix(2000))
+        Task {
+            await AIService.generateReplies(to: message, allowNetwork: allow) { texts, engine in
+                guard gen.isCurrent(g) else { return }
+                state.replies = state.replies.map { card in
+                    var c = card
+                    if let t = texts[c.id], !t.isEmpty { c.text = t }
+                    return c
+                }
+                state.replyEngine = engine
+            }
+            DispatchQueue.main.async { if gen.isCurrent(g) { state.replyBusy = false } }
+        }
+    }
+
+    func insertReply(_ card: ReplyCard) {
+        gridFeedback()
+        guard !card.text.isEmpty else { return }
+        insertSmart(card.text)
+        setPanel(.none)
+    }
+
+    // MARK: Typing latency (measured in the key grid, shown in the app's diagnostics)
+
+    func saveLatencyStats() {
+        guard let g = grid, g.keyCount > 0 else { return }
+        store.keyLatency = String(format: "%.2f ms avg · %.2f ms max over %d keys", g.avgKeyMs, g.maxKeyMs, g.keyCount)
     }
 
     // MARK: Voice typing (inside the keyboard)

@@ -73,6 +73,8 @@ final class KeyboardDictation {
     private var completion: ((String) -> Void)?
     private var lastLevel: CFTimeInterval = 0
     private(set) var log: [String] = []
+    /// Your personal dictionary words help the recognizer spell names and slang right.
+    private lazy var contextual: [String] = Array(SharedStore.shared.personalWords.prefix(100))
 
     var fullText: String { acc.text }
 
@@ -195,9 +197,11 @@ final class KeyboardDictation {
         guard let rec = recognizer else { return }
         let req = SFSpeechAudioBufferRecognitionRequest()
         req.shouldReportPartialResults = true
-        if rec.supportsOnDeviceRecognition { req.requiresOnDeviceRecognition = true }
+        // on-device only when it's supported for this (English) locale; otherwise Apple's server, which is more accurate
+        if rec.supportsOnDeviceRecognition && rec.locale.identifier.hasPrefix("en") { req.requiresOnDeviceRecognition = true }
         req.addsPunctuation = true
         req.taskHint = .dictation
+        req.contextualStrings = contextual
         request = req
         task = rec.recognitionTask(with: req) { [weak self] result, error in
             DispatchQueue.main.async { self?.handleResult(result, error, req) }
@@ -446,7 +450,9 @@ final class KeyboardDictation {
         let req = SFSpeechURLRecognitionRequest(url: url)
         req.shouldReportPartialResults = false
         req.addsPunctuation = true
-        if rec.supportsOnDeviceRecognition { req.requiresOnDeviceRecognition = true }
+        if rec.supportsOnDeviceRecognition && rec.locale.identifier.hasPrefix("en") { req.requiresOnDeviceRecognition = true }
+        req.taskHint = .dictation
+        req.contextualStrings = contextual
         let timeout = DispatchWorkItem { [weak self] in
             guard let self = self, !self.finished else { return }
             self.note("Step 9 File recognition timed out")

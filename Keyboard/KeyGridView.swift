@@ -1,4 +1,5 @@
 import UIKit
+import os
 
 enum KBPage { case letters, numbers, symbols }
 enum ShiftState { case off, on, locked }
@@ -52,7 +53,7 @@ final class KeyCapView: UIView {
         layer.cornerRadius = 5
         layer.cornerCurve = .continuous
         layer.shadowColor = UIColor.black.cgColor
-        layer.shadowOpacity = 0.20
+        layer.shadowOpacity = 0.30
         layer.shadowOffset = CGSize(width: 0, height: 1)
         layer.shadowRadius = 0
         label.textAlignment = .center
@@ -86,9 +87,11 @@ final class KeyGridView: UIView, UIInputViewAudioFeedback {
     private var theme = KeyTheme(dark: false)
     /// Bolder labels/symbols (Settings > Bold keys, on by default).
     var boldKeys = true { didSet { if oldValue != boldKeys { updateLabels() } } }
-    private var letterWeight: UIFont.Weight { boldKeys ? .medium : .regular }
-    private var specialWeight: UIFont.Weight { boldKeys ? .medium : .regular }
-    private var symbolWeight: UIImage.SymbolWeight { boldKeys ? .semibold : .regular }
+    private var letterWeight: UIFont.Weight { boldKeys ? .semibold : .regular }
+    private var specialWeight: UIFont.Weight { boldKeys ? .semibold : .regular }
+    private var symbolWeight: UIImage.SymbolWeight { boldKeys ? .bold : .regular }
+    private let letterFontBold = UIFont.systemFont(ofSize: 25, weight: .semibold)
+    private let letterFontRegular = UIFont.systemFont(ofSize: 23, weight: .regular)
 
     private var keys: [KeyCapView] = []
     private var hitRects: [CGRect] = []
@@ -99,11 +102,13 @@ final class KeyGridView: UIView, UIInputViewAudioFeedback {
     private let bubbleLabel = UILabel()
     private let accentStrip = UIView()
     private var accentLabels: [UILabel] = []
+    private var accentPool: [UILabel] = []
     private var accentOptions: [String] = []
     private var accentIndex = -1
 
     private struct TouchInfo {
         var key: KeyCapView
+        var upper = false
         let start: CGPoint
         var lastX: CGFloat
         var trackpad = false
@@ -146,6 +151,16 @@ final class KeyGridView: UIView, UIInputViewAudioFeedback {
         accentStrip.layer.shadowOpacity = 0.22
         accentStrip.layer.shadowRadius = 4
         accentStrip.isHidden = true
+        // preallocated accent cells: nothing is allocated while you type
+        for _ in 0..<8 {
+            let l = UILabel()
+            l.textAlignment = .center
+            l.layer.cornerRadius = 6
+            l.clipsToBounds = true
+            l.isHidden = true
+            accentStrip.addSubview(l)
+            accentPool.append(l)
+        }
     }
 
     required init?(coder: NSCoder) { fatalError() }
@@ -303,7 +318,7 @@ final class KeyGridView: UIView, UIInputViewAudioFeedback {
             switch k.kind {
             case .char(let s):
                 k.label.text = display(s)
-                k.label.font = .systemFont(ofSize: boldKeys ? 24 : 23, weight: letterWeight)
+                k.label.font = boldKeys ? letterFontBold : letterFontRegular
                 k.alpha = trackpadOn ? 0.15 : 1
             case .shift:
                 let name = shift == .off ? "shift" : (shift == .on ? "shift.fill" : "capslock.fill")
@@ -371,26 +386,22 @@ final class KeyGridView: UIView, UIInputViewAudioFeedback {
 
     private func showAccents(for k: KeyCapView, options: [String]) {
         hideBubble()
-        accentOptions = options.map { display($0) }
-        accentLabels.forEach { $0.removeFromSuperview() }
-        accentLabels = []
+        accentOptions = Array(options.prefix(accentPool.count))
         let cellW = max(32, k.frame.width + 2), h = k.frame.height + 8
-        let w = cellW * CGFloat(options.count) + 8
+        let w = cellW * CGFloat(accentOptions.count) + 8
         var x = k.frame.midX - cellW / 2 - 4
         if x + w > bounds.width { x = bounds.width - w }
         x = max(0, x)
         accentStrip.frame = CGRect(x: x, y: k.frame.minY - h - 6, width: w, height: h)
         accentStrip.layer.shadowPath = UIBezierPath(roundedRect: accentStrip.bounds, cornerRadius: 9).cgPath
-        for (i, o) in accentOptions.enumerated() {
-            let l = UILabel(frame: CGRect(x: 4 + CGFloat(i) * cellW, y: 4, width: cellW, height: h - 8))
-            l.text = o
-            l.textAlignment = .center
+        accentLabels = Array(accentPool.prefix(accentOptions.count))
+        for (i, l) in accentPool.enumerated() {
+            guard i < accentOptions.count else { l.isHidden = true; continue }
+            l.frame = CGRect(x: 4 + CGFloat(i) * cellW, y: 4, width: cellW, height: h - 8)
+            l.text = accentOptions[i]
             l.font = .systemFont(ofSize: 24, weight: letterWeight)
             l.textColor = theme.text
-            l.layer.cornerRadius = 6
-            l.clipsToBounds = true
-            accentStrip.addSubview(l)
-            accentLabels.append(l)
+            l.isHidden = false
         }
         accentStrip.isHidden = false
         bringSubviewToFront(accentStrip)
@@ -412,17 +423,30 @@ final class KeyGridView: UIView, UIInputViewAudioFeedback {
 
     // MARK: Touches (fire on touch-down, no gesture-recognizer delay)
 
-    /// Letters commit on touch-up (like iOS); a new finger landing commits any letter still held,
-    /// so fast two-thumb typing never drops or reorders keys.
-    private func commitHeldLetters() {
+    /// Letters are typed on touch-down (instant). When another finger lands, any letter still
+    /// held is released, so fast two-thumb typing never waits on the previous finger.
+    private func releaseHeldLetters() {
         for (id, info) in touchesInfo {
-            guard case .char(let ch) = info.key.kind, !info.accentShown else { continue }
+            guard case .char = info.key.kind, !info.accentShown else { continue }
             info.longPressTimer?.invalidate()
-            delegate?.gridInsert(display(ch))
             setPressed(info.key, false)
             touchesInfo.removeValue(forKey: id)
         }
         hideBubble()
+    }
+
+    // Per-key timing (os_signpost for Instruments + running stats for the diagnostics screen)
+    private static let signposter = OSSignposter(subsystem: "com.bobbymedia.writewise.keyboard", category: "typing")
+    private(set) var keyCount = 0
+    private(set) var maxKeyMs: Double = 0
+    private var totalKeyMs: Double = 0
+    var avgKeyMs: Double { keyCount == 0 ? 0 : totalKeyMs / Double(keyCount) }
+
+    private func recordKey(_ start: CFTimeInterval) {
+        let ms = (CACurrentMediaTime() - start) * 1000
+        keyCount += 1
+        totalKeyMs += ms
+        if ms > maxKeyMs { maxKeyMs = ms }
     }
 
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
@@ -430,13 +454,18 @@ final class KeyGridView: UIView, UIInputViewAudioFeedback {
             let p = t.location(in: self)
             guard let i = keyIndex(at: p), i < keys.count else { continue }
             let k = keys[i]
-            commitHeldLetters()
+            let t0 = CACurrentMediaTime()
+            let sp = KeyGridView.signposter.beginInterval("key")
+            releaseHeldLetters()
             var info = TouchInfo(key: k, start: p, lastX: p.x)
-            delegate?.gridFeedback()
+            delegate?.gridFeedback()                // one prepared light haptic, on touch-down
             setPressed(k, true)
             switch k.kind {
             case .char(let s):
-                showBubble(for: k, text: display(s))
+                let text = display(s)
+                info.upper = text != s
+                showBubble(for: k, text: text)
+                delegate?.gridInsert(text)           // instant: typed on touch-down
                 info.longPressTimer = accentTimer(for: t, key: k, char: s)
             case .shift:
                 delegate?.gridShift()
@@ -459,6 +488,8 @@ final class KeyGridView: UIView, UIInputViewAudioFeedback {
                 break
             }
             touchesInfo[ObjectIdentifier(t)] = info
+            KeyGridView.signposter.endInterval("key", sp)
+            recordKey(t0)
         }
     }
 
@@ -469,7 +500,7 @@ final class KeyGridView: UIView, UIInputViewAudioFeedback {
             cur.accentShown = true
             self.touchesInfo[ObjectIdentifier(t)] = cur
             self.hideBubble()
-            self.showAccents(for: k, options: opts)
+            self.showAccents(for: k, options: cur.upper ? opts.map { $0.uppercased() } : opts)
         }
     }
 
@@ -485,13 +516,15 @@ final class KeyGridView: UIView, UIInputViewAudioFeedback {
                     let i = max(0, min(accentLabels.count - 1, Int(local / cellW)))
                     if i != accentIndex { selectAccent(i) }
                 } else if let i = keyIndex(at: p), i < keys.count, keys[i] !== info.key, case .char(let s) = keys[i].kind {
-                    // the balloon follows the finger; the key under it on release is typed
+                    // slid onto another key: the balloon follows and the typed letter is swapped
                     let nk = keys[i]
+                    let text = info.upper ? s.uppercased() : s
                     info.longPressTimer?.invalidate()
                     setPressed(info.key, false)
                     info.key = nk
                     setPressed(nk, true)
-                    showBubble(for: nk, text: display(s))
+                    showBubble(for: nk, text: text)
+                    delegate?.gridReplaceLast(with: text)
                     info.longPressTimer = accentTimer(for: t, key: nk, char: s)
                 }
             case .space:
@@ -541,14 +574,12 @@ final class KeyGridView: UIView, UIInputViewAudioFeedback {
             info.longPressTimer?.invalidate()
             let k = info.key
             switch k.kind {
-            case .char(let ch):
+            case .char:
                 if info.accentShown {
-                    if commit, accentIndex >= 0, accentIndex < accentOptions.count {
-                        delegate?.gridInsert(accentOptions[accentIndex])
+                    if commit, accentIndex > 0, accentIndex < accentOptions.count {
+                        delegate?.gridReplaceLast(with: accentOptions[accentIndex])
                     }
                     hideAccents()
-                } else if commit {
-                    delegate?.gridInsert(display(ch))
                 }
                 hideBubble()
             case .space:
