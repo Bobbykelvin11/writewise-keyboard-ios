@@ -1,4 +1,5 @@
 import Foundation
+import CoreGraphics
 
 /// Which engine runs AI writing.
 enum AIProvider: String, CaseIterable, Identifiable {
@@ -23,6 +24,34 @@ enum AppTheme: String, CaseIterable, Identifiable {
         case .system: return "System"
         case .light: return "Light"
         case .dark: return "Dark"
+        }
+    }
+}
+
+/// Key size (Settings > Look, and the keyboard's own menu). Large is the default.
+enum KeySize: String, CaseIterable, Identifiable {
+    case normal, large, extraLarge
+    var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .normal: return "Normal"
+        case .large: return "Large"
+        case .extraLarge: return "Extra large"
+        }
+    }
+    /// Height of the 4 key rows (the suggestion bar adds 40 pt).
+    var gridHeight: CGFloat {
+        switch self {
+        case .normal: return 224     // 44 pt keys (iOS default)
+        case .large: return 240      // ~49 pt keys
+        case .extraLarge: return 260 // ~54 pt keys
+        }
+    }
+    var letterSize: CGFloat {
+        switch self {
+        case .normal: return 25
+        case .large: return 26
+        case .extraLarge: return 28
         }
     }
 }
@@ -88,6 +117,47 @@ final class SharedStore {
     var polishDictation: Bool { get { bool("polishDictation", true) } set { defaults.set(newValue, forKey: "polishDictation") } }
     var boldKeys: Bool { get { bool("boldKeys", true) } set { defaults.set(newValue, forKey: "boldKeys") } }
     var showTone: Bool { get { bool("showTone", true) } set { defaults.set(newValue, forKey: "showTone") } }
+    var uppercaseLabels: Bool { get { bool("uppercaseLabels", true) } set { defaults.set(newValue, forKey: "uppercaseLabels") } }
+    var emojiPredictions: Bool { get { bool("emojiPredictions", true) } set { defaults.set(newValue, forKey: "emojiPredictions") } }
+    var keySize: KeySize {
+        get { KeySize(rawValue: string("keySize", KeySize.large.rawValue)) ?? .large }
+        set { defaults.set(newValue.rawValue, forKey: "keySize") }
+    }
+
+    // MARK: Emoji
+    var recentEmoji: [String] {
+        get { defaults.stringArray(forKey: "recentEmoji") ?? [] }
+        set { defaults.set(Array(newValue.prefix(30)), forKey: "recentEmoji") }
+    }
+    func useEmoji(_ e: String) {
+        var r = recentEmoji.filter { $0 != e }
+        r.insert(e, at: 0)
+        recentEmoji = r
+    }
+    /// Remembered skin tone per base emoji ("👍" -> "👍🏽").
+    var emojiTones: [String: String] {
+        get { (defaults.dictionary(forKey: "emojiTones") as? [String: String]) ?? [:] }
+        set { defaults.set(newValue, forKey: "emojiTones") }
+    }
+
+    // MARK: AI Reply
+    var replyStyleIDs: [String] {
+        get { ReplyCore.normalize(defaults.stringArray(forKey: "replyStyles") ?? ReplyCore.defaultSelection) }
+        set { defaults.set(ReplyCore.normalize(newValue), forKey: "replyStyles") }
+    }
+    /// Rolling conversation memory (stays on this iPhone, cleared from the reply panel).
+    var conversation: [ConvoTurn] {
+        get {
+            guard let d = defaults.data(forKey: "conversation"), let h = try? JSONDecoder().decode([ConvoTurn].self, from: d) else { return [] }
+            return ReplyCore.fresh(h, now: Date().timeIntervalSince1970)
+        }
+        set { defaults.set(try? JSONEncoder().encode(newValue), forKey: "conversation") }
+    }
+    func remember(_ who: String, _ text: String) {
+        conversation = ReplyCore.remember(conversation, who: who, text: text, now: Date().timeIntervalSince1970)
+    }
+    func clearConversation() { defaults.removeObject(forKey: "conversation") }
+
 
     var theme: AppTheme {
         get { AppTheme(rawValue: string("theme", AppTheme.light.rawValue)) ?? .light }

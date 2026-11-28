@@ -45,30 +45,9 @@ final class GrammarEngine {
 
     // MARK: Word tables
 
-    static let contractions: [String: String] = [
-        "dont": "don't", "cant": "can't", "wont": "won't", "im": "I'm", "ive": "I've",
-        "didnt": "didn't", "doesnt": "doesn't", "isnt": "isn't", "wasnt": "wasn't", "arent": "aren't",
-        "werent": "weren't", "couldnt": "couldn't", "wouldnt": "wouldn't", "shouldnt": "shouldn't",
-        "havent": "haven't", "hasnt": "hasn't", "hadnt": "hadn't", "youre": "you're", "theyre": "they're",
-        "thats": "that's", "whats": "what's", "shes": "she's", "theres": "there's", "wheres": "where's",
-        "youve": "you've", "theyve": "they've", "weve": "we've", "youll": "you'll", "theyll": "they'll",
-        "wouldve": "would've", "couldve": "could've", "shouldve": "should've", "aint": "ain't",
-        "heres": "here's", "whos": "who's", "doesn": "doesn't", "didn": "didn't",
-    ]
+    static let contractions = SpellCore.contractions
 
-    static let typos: [String: String] = [
-        "teh": "the", "adn": "and", "recieve": "receive", "recieved": "received", "wierd": "weird",
-        "definately": "definitely", "definatly": "definitely", "seperate": "separate", "occured": "occurred",
-        "untill": "until", "wich": "which", "becuase": "because", "becasue": "because", "beleive": "believe",
-        "thier": "their", "freind": "friend", "freinds": "friends", "tommorow": "tomorrow", "tomorow": "tomorrow",
-        "goverment": "government", "enviroment": "environment", "accomodate": "accommodate", "alot": "a lot",
-        "realy": "really", "truely": "truly", "hte": "the", "taht": "that", "waht": "what",
-        "jsut": "just", "knwo": "know", "konw": "know", "ot": "to", "fo": "of", "yuo": "you", "ur": "your",
-        "pls": "please", "plz": "please", "thx": "thanks", "becaus": "because", "probaly": "probably",
-        "basicly": "basically", "finaly": "finally", "begining": "beginning", "calender": "calendar",
-        "embarass": "embarrass", "existance": "existence", "foriegn": "foreign", "occassion": "occasion",
-        "publically": "publicly", "neccessary": "necessary", "necesary": "necessary", "sucess": "success",
-    ]
+    static let typos = SpellCore.typos
 
     static let nextWords: [String: [String]] = [
         "i": ["am", "think", "will"], "thank": ["you", "God", "goodness"], "thanks": ["for", "so", "again"],
@@ -104,13 +83,7 @@ final class GrammarEngine {
         return ".!?\n".contains(last)
     }
 
-    static func matchCase(_ new: String, like old: String) -> String {
-        guard !new.isEmpty, let f = old.first else { return new }
-        if new == "I" || new.hasPrefix("I'") { return new }
-        if old.count > 1 && old == old.uppercased() && old.rangeOfCharacter(from: .letters) != nil { return new.uppercased() }
-        if f.isUppercase { return new.prefix(1).uppercased() + new.dropFirst() }
-        return new
-    }
+    static func matchCase(_ new: String, like old: String) -> String { SpellCore.matchCase(new, like: old) }
 
     static func editDistance(_ a: String, _ b: String) -> Int {
         let x = Array(a), y = Array(b)
@@ -337,64 +310,15 @@ final class GrammarEngine {
         String(s.reversed().prefix(while: { !$0.isWhitespace }).reversed())
     }
 
-    static let neighbours: [Character: String] = [
-        "q": "wa", "w": "qeas", "e": "wrds", "r": "etdf", "t": "ryfg", "y": "tugh", "u": "yihj", "i": "uojk", "o": "ipkl", "p": "ol",
-        "a": "qwsz", "s": "awedxz", "d": "serfcx", "f": "drtgvc", "g": "ftyhbv", "h": "gyujnb", "j": "huikmn", "k": "jiolm", "l": "kop",
-        "z": "asx", "x": "zsdc", "c": "xdfv", "v": "cfgb", "b": "vghn", "n": "bhjm", "m": "njk",
-    ]
-
-    /// Optimal-string-alignment distance (counts a swap of two letters as one edit).
-    static func damerau(_ a: String, _ b: String) -> Int {
-        let x = Array(a), y = Array(b)
-        if x.isEmpty { return y.count }
-        if y.isEmpty { return x.count }
-        var d = Array(repeating: Array(repeating: 0, count: y.count + 1), count: x.count + 1)
-        for i in 0...x.count { d[i][0] = i }
-        for j in 0...y.count { d[0][j] = j }
-        for i in 1...x.count {
-            for j in 1...y.count {
-                let cost = x[i - 1] == y[j - 1] ? 0 : 1
-                d[i][j] = min(d[i - 1][j] + 1, d[i][j - 1] + 1, d[i - 1][j - 1] + cost)
-                if i > 1 && j > 1 && x[i - 1] == y[j - 2] && x[i - 2] == y[j - 1] {
-                    d[i][j] = min(d[i][j], d[i - 2][j - 2] + 1)
-                }
-            }
-        }
-        return d[x.count][y.count]
-    }
-
-    private static let alphabet = Array("abcdefghijklmnopqrstuvwxyz")
-
-    /// All strings one edit away (delete, swap, replace, insert).
-    static func edits1(_ w: String) -> [(String, Bool)] {
-        let c = Array(w)
-        var out: [(String, Bool)] = []   // (candidate, isAdjacentKeyReplace)
-        for i in 0..<c.count {
-            var d = c; d.remove(at: i); out.append((String(d), false))
-            if i + 1 < c.count { var t = c; t.swapAt(i, i + 1); out.append((String(t), true)) }
-            for a in alphabet where a != c[i] {
-                var r = c; r[i] = a
-                out.append((String(r), neighbours[c[i]]?.contains(a) ?? false))
-            }
-        }
-        for i in 0...c.count {
-            for a in alphabet { var n = c; n.insert(a, at: i); out.append((String(n), false)) }
-        }
-        return out
-    }
+    static func damerau(_ a: String, _ b: String) -> Int { SpellCore.damerau(a, b) }
 
     /// Automatic correction for the word just finished, or nil to leave it alone.
     func autocorrection(for word: String, sentenceStart: Bool = false) -> String? {
         guard !word.isEmpty else { return nil }
-        let lower = word.lowercased()
-        if word == "i" { return "I" }
         if SharedStore.shared.isPersonal(word) { return nil }
-        if let c = GrammarEngine.contractions[lower] { return GrammarEngine.matchCase(c, like: word) }
-        if let t = GrammarEngine.typos[lower], t != lower { return GrammarEngine.matchCase(t, like: word) }
-        guard word.count >= 3, word.allSatisfy({ $0.isLetter && $0.isASCII }) else { return nil }
-        if word == word.uppercased() { return nil }                                   // acronyms
-        if let f = word.first, f.isUppercase, !sentenceStart { return nil }            // names
-        if word.dropFirst().contains(where: { $0.isUppercase }) { return nil }         // iPhone, McDonald
+        if let q = SpellCore.quickFix(word) { return q }
+        guard SpellCore.eligible(word, sentenceStart: sentenceStart) else { return nil }
+        let lower = word.lowercased()
         let lex = Lexicon.shared
         lex.ensureLoaded()
         if let r = lex.rank(lower), r < 22000 { return nil }                           // common word or slang
@@ -402,27 +326,8 @@ final class GrammarEngine {
         let full = NSRange(location: 0, length: ns.length)
         let miss = checker.rangeOfMisspelledWord(in: word, range: full, startingAt: 0, wrap: false, language: language)
         guard miss.location != NSNotFound else { return nil }
-
-        var best: (word: String, score: Int)?
-        func consider(_ cand: String, distance: Int, adjacent: Bool) {
-            let rank = lex.rank(cand) ?? 40_000
-            var score = distance * 50_000 + rank
-            if adjacent { score -= 6_000 }
-            if cand.first == lower.first { score -= 2_000 }
-            if best == nil || score < best!.score { best = (cand, score) }
-        }
-        for (cand, adj) in GrammarEngine.edits1(lower) where lex.rank(cand) != nil {
-            consider(cand, distance: 1, adjacent: adj)
-        }
-        let limit = word.count >= 6 ? 2 : 1
-        for g in (checker.guesses(forWordRange: full, in: word, language: language) ?? []).prefix(6) {
-            let gl = g.lowercased()
-            guard !gl.contains(" "), gl.allSatisfy({ $0.isLetter || $0 == "'" }) else { continue }
-            let d = GrammarEngine.damerau(lower, gl)
-            if d <= limit { consider(gl, distance: d, adjacent: false) }
-        }
-        guard let b = best, b.word != lower else { return nil }
-        return GrammarEngine.matchCase(b.word, like: word)
+        let guesses = checker.guesses(forWordRange: full, in: word, language: language) ?? []
+        return SpellCore.best(for: word, rank: { lex.rank($0) }, guesses: guesses)
     }
 
     func predictions(context: String) -> [String] {
