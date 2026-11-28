@@ -28,6 +28,10 @@ tone rewrites, AI writing and voice dictation. Independent project, not affiliat
 - AI Reply v2: pick up to 4 of 7 styles (Romantic, Keep it going, Friendly, Detailed, Flirty, Short, Professional; default Romantic / Keep it going / Friendly / Detailed). Written as you, length matched to the message, with a rolling conversation memory on the phone (copied messages + replies you insert, "Clear chat"), an instruction box ("make it sweeter", "ask her out") and Regenerate. Apple on-device model (streaming) → your API → templates (`Shared/ReplyCore.swift`, unit-tested).
 - Autocorrect while typing: the fix is worked out after every key, shown highlighted in the middle slot while you type and applied the moment you press space/punctuation (late results up to 600 ms are still applied, re-typing anything typed after). Backspace undoes it (`Shared/SpellCore.swift`, unit-tested on teh, recieve, becuase, wierd, adn, im, dont, thier, alot, tomorow and more).
 
+- v1.6: **live autocorrect while you type** — the raw letters you typed are re-decoded after every key on a background queue (`Shared/LiveCorrect.swift`): known typos (teh → the, dont → don't) are fixed the moment the last letter lands, slips are fixed mid-word (recie → recei… → receive) and an early guess is repaired by later letters. Anything that is a real word or the start of a common word is never touched (unit test: the 8,000 most common words typed letter by letter never change). One backspace undoes a fix and ignores that word; the corrected word flashes green in the bar. Sentence starts are capitalized; space/punctuation still runs the full spell-check pass.
+- v1.6 look: soft light-grey tray, white rounded keys with hairline borders and soft shadows, green #15C47E accent (badge, highlights, return key, active shift), press-in key animation, SF Pro, light/dark following the iPhone by default. Suggestion bar: grammar chip (a/an, their/there, its/it's, repeated words, capitals) with a green underline + predictions; next-word predictions from a bundled bigram list (`Shared/bigrams_en.txt`).
+- On-device intelligence uses Apple's UITextChecker + frequency word and bigram lists (tiny, fast, within the keyboard extension memory limit) and Apple Foundation Models for AI features; no Core ML model is bundled.
+
 ## Tests
 `swift test` runs the dictation, autocorrect and AI Reply unit tests (also run in CI before the IPA build).
 
@@ -36,5 +40,6 @@ Push to `main` or run the workflow manually; download the `WriteWise-ipa` artifa
 
 ## Credits
 - In-keyboard microphone capture adapted from [stephancill/ios-keyboard-dictation](https://github.com/stephancill/ios-keyboard-dictation) (MIT License).
+- Next-word list (`Shared/bigrams_en.txt`) counted from OpenSubtitles 2018 English (via OPUS, opus.nlpl.eu; P. Lison and J. Tiedemann, 2016), shared under CC BY-SA 4.0 like the word list.
 - Emoji list generated from the Unicode `emoji-test.txt` 14.0 data file (Unicode License).
 - Autocorrect word list derived from [hermitdave/FrequencyWords](https://github.com/hermitdave/FrequencyWords) (code MIT; word-frequency data CC BY-SA 4.0, from OpenSubtitles). `Shared/words_en.txt` is the top 30,000 lowercase English words from `en_50k.txt` and is shared under CC BY-SA 4.0.

@@ -35,7 +35,7 @@ jobs:
             echo "FoundationModels SDK absent -> on-device AI compiled out"
           fi
 
-      - name: Unit tests (dictation, autocorrect, AI reply)
+      - name: Unit tests (dictation, autocorrect, live autocorrect, AI reply)
         run: swift test 2>&1 | tail -40; test ${PIPESTATUS[0]} -eq 0
 
       - name: Generate AppIcon
