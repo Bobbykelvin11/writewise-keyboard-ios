@@ -193,6 +193,19 @@ final class SharedStore {
     var prefs: PrefValues { PrefValues.load { self.defaults.object(forKey: $0) } }
     func setPref(_ p: Pref, _ on: Bool) { defaults.set(PrefValues.stored(p, on), forKey: p.key) }
 
+    // MARK: AI tools order (Feature Order screen) + Text Preferences (Write | Reply)
+    var toolOrder: [AITool] {
+        get { AITool.normalize(defaults.stringArray(forKey: "aiToolOrder") ?? []) }
+        set { defaults.set(newValue.map(\.rawValue), forKey: "aiToolOrder") }
+    }
+    var textPrefs: TextPrefs {
+        get {
+            guard let d = defaults.data(forKey: "textPrefs"), let p = try? JSONDecoder().decode(TextPrefs.self, from: d) else { return TextPrefs() }
+            return p
+        }
+        set { defaults.set(try? JSONEncoder().encode(newValue), forKey: "textPrefs") }
+    }
+
     // MARK: Personal dictionary
     var personalWords: [String] {
         get { defaults.stringArray(forKey: "personalWords") ?? [] }

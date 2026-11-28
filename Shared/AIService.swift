@@ -199,6 +199,61 @@ enum AIService {
         throw AIError.needsAI("“\(action.title)” needs Apple Intelligence (iOS 26) or an AI key. Add a free key in the WriteWise app > Settings > AI.")
     }
 
+    // MARK: AI tools (Feature Order) and Write | Reply with Text Preferences
+
+    /// Same engine order as every other AI action: Apple on-device AI -> your API key -> offline rules.
+    static func runTask(_ task: AITask, allowNetwork: Bool) async throws -> AIOutput {
+        let s = SharedStore.shared
+        let provider = s.provider
+        let (system, user) = task.prompts
+        var lastError: Error?
+        if (provider == .auto || provider == .onDevice) && onDeviceAvailable {
+            do {
+                let out = clean(try await runOnDevice(system: system, user: user))
+                if !out.isEmpty { return AIOutput(text: out, engine: "Apple on-device AI") }
+            } catch { lastError = error }
+        }
+        if provider != .offline && s.hasCustomEndpoint && allowNetwork {
+            do {
+                let out = clean(try await runCustom(system: system, user: user, temperature: 0.7))
+                if !out.isEmpty { return AIOutput(text: out, engine: "Your API · \(s.model.isEmpty ? "default" : s.model)") }
+            } catch { lastError = error }
+        }
+        if let off = offlineTask(task) {
+            return AIOutput(text: off, engine: lastError == nil ? "Offline rules" : "Offline rules (AI failed: \(lastError!.localizedDescription))")
+        }
+        if provider == .custom && s.hasCustomEndpoint && !allowNetwork {
+            throw AIError.needsAI("Turn on Allow Full Access for the WriteWise keyboard so it can use your API key.")
+        }
+        if let e = lastError { throw e }
+        throw AIError.needsAI("“\(task.title)” needs Apple Intelligence (iOS 26) or an AI key. Add a free key in the WriteWise app > Settings > AI.")
+    }
+
+    /// What still works with no AI at all.
+    static func offlineTask(_ task: AITask) -> String? {
+        switch task {
+        case .tone(let t, let text):
+            let x = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !x.isEmpty else { return nil }
+            switch t {
+            case .professional, .business: return RewriteEngine.professional(x)
+            case .academic: return RewriteEngine.formal(x)
+            case .confident: return RewriteEngine.confident(x)
+            case .friendly, .happy: return RewriteEngine.friendly(x)
+            default: return nil
+            }
+        case .checkGrammar(let text): return text.isEmpty ? nil : RewriteEngine.fixGrammar(text)
+        case .paraphrase(let text): return text.isEmpty ? nil : RewriteEngine.improve(text)
+        case .reply(let m, _, _):
+            let t = ReplyCore.templates(m, styles: ReplyCore.defaultSelection)
+            return ReplyCore.defaultSelection.compactMap { t[$0] }.first
+        case .synonyms(let w, _):
+            let s = Thesaurus.shared.synonyms(for: w, limit: 8)
+            return s.isEmpty ? nil : s.joined(separator: ", ")
+        case .write, .continueText, .ask, .translate: return nil
+        }
+    }
+
     // MARK: Voice typing polish (punctuation/capitalization only)
 
     /// AI polish that is only accepted if every word is unchanged and in order; otherwise the
