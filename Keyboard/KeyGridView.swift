@@ -297,9 +297,9 @@ final class KeyGridView: UIView, UIInputViewAudioFeedback {
             for (i, slot) in slots.enumerated() {
                 let key = keys[idx]
                 // bounds + center (not frame) so a key mid press-animation still lays out correctly
-                let r = slot.insetBy(dx: W < 360 ? 2.5 : 3, dy: rowH >= 58 ? 5 : 5.5)
-                key.bounds = CGRect(origin: .zero, size: r.size)
-                key.center = CGPoint(x: r.midX, y: r.midY)
+                let cap = slot.insetBy(dx: W < 360 ? 2.5 : 3, dy: rowH >= 58 ? 5 : 5.5)
+                key.bounds = CGRect(origin: .zero, size: cap.size)
+                key.center = CGPoint(x: cap.midX, y: cap.midY)
                 // Hit areas cover the gaps: extend to midpoints between neighbours and to edges.
                 let left = i == 0 ? 0 : (slots[i - 1].maxX + slot.minX) / 2
                 let right = i == slots.count - 1 ? W : (slot.maxX + slots[i + 1].minX) / 2
