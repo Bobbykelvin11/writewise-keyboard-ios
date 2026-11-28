@@ -209,3 +209,69 @@ enum Languages {
                       "Arabic", "Hindi", "Russian", "Turkish", "Dutch", "Polish", "Swahili", "Yoruba", "Igbo", "Hausa",
                       "Indonesian", "Vietnamese", "Filipino", "Greek", "Hebrew", "Ukrainian", "English"]
 }
+
+
+// MARK: AI Reply panel helpers (the 7 tools next to the reply styles)
+
+extension AITool {
+    /// Tools shown in the AI Reply panel: every tool except Reply, in the saved Feature Order.
+    static func replyPanelTools(_ order: [AITool]) -> [AITool] {
+        normalize(order.map(\.rawValue)).filter { $0 != .reply }
+    }
+}
+
+/// What a Reply-panel tool works on: a generated draft, or the copied incoming message when there is no draft yet (e.g. Translate).
+enum ReplyToolTarget: Equatable {
+    case draft(id: String, text: String)
+    case incoming(String)
+
+    var text: String {
+        switch self {
+        case .draft(_, let t): return t
+        case .incoming(let t): return t
+        }
+    }
+}
+
+enum ReplyToolApply {
+    /// Selected draft if it has text, else the first ready draft, else the incoming message.
+    static func target(tool: AITool, selectedID: String?, drafts: [(id: String, text: String)], incoming: String) -> ReplyToolTarget? {
+        let ready = drafts.filter { !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        let selected = selectedID.flatMap { id in ready.first { $0.id == id } } ?? ready.first
+        if let s = selected { return .draft(id: s.id, text: s.text) }
+        let src = incoming.trimmingCharacters(in: .whitespacesAndNewlines)
+        return src.isEmpty ? nil : .incoming(src)
+    }
+
+    /// Continue Text should add on to the draft; if the model repeated the original, keep only the new tail.
+    static func appendContinuation(original: String, addition: String) -> String {
+        let o = original.trimmingCharacters(in: .whitespacesAndNewlines)
+        var a = addition.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !a.isEmpty else { return original }
+        if !o.isEmpty, a.hasPrefix(o), a.count > o.count {
+            a = String(a.dropFirst(o.count)).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        guard !a.isEmpty else { return original }
+        if o.isEmpty { return a }
+        return o.last!.isWhitespace ? o + a : o + " " + a
+    }
+
+    /// Last letter-word in `text`, and the text with that word swapped (keeps capitalization and a trailing space).
+    static func replaceLastWord(_ text: String, with new: String) -> (word: String, text: String)? {
+        var trailing = ""
+        var chars = Array(text)
+        while let l = chars.last, l.isWhitespace {
+            trailing.insert(l, at: trailing.startIndex)
+            chars.removeLast()
+        }
+        var word = ""
+        while let l = chars.last, l.isLetter || l == "'" {
+            word.insert(l, at: word.startIndex)
+            chars.removeLast()
+        }
+        guard !word.isEmpty else { return nil }
+        var out = new
+        if let f = word.first, f.isUppercase { out = new.prefix(1).uppercased() + new.dropFirst() }
+        return (word, String(chars) + out + trailing)
+    }
+}

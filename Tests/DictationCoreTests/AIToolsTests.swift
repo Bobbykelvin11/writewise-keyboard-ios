@@ -40,4 +40,38 @@ final class AIToolsTests: XCTestCase {
         XCTAssertEqual(AITask.parseSynonyms("big, large, huge, Big", excluding: "big"), ["large", "huge"])
         XCTAssertEqual(AITask.parseSynonyms("1. glad\n2. joyful\n- cheerful.", excluding: "happy"), ["glad", "joyful", "cheerful"])
     }
+
+    func testReplyPanelTools() {
+        XCTAssertEqual(AITool.replyPanelTools([]).map(\.title),
+                       ["Tone Changer", "Continue Text", "Check Grammar", "Ask AI", "Translate", "Paraphrase", "Find Synonyms"])
+        XCTAssertFalse(AITool.replyPanelTools([]).contains(.reply))
+        XCTAssertEqual(AITool.replyPanelTools([.findSynonyms, .reply, .askAI]),
+                       [.findSynonyms, .askAI, .toneChanger, .continueText, .checkGrammar, .translate, .paraphrase])
+        XCTAssertEqual(AITool.replyPanelTools([.findSynonyms, .reply, .askAI]).count, 7)
+    }
+
+    func testReplyToolTarget() {
+        let drafts = [("romantic", "Can't wait 💕"), ("friendly", "Haha same")]
+        XCTAssertEqual(ReplyToolApply.target(tool: .paraphrase, selectedID: "friendly", drafts: drafts, incoming: "Dinner?"),
+                       .draft(id: "friendly", text: "Haha same"))
+        XCTAssertEqual(ReplyToolApply.target(tool: .translate, selectedID: nil, drafts: [], incoming: "Dinner?"),
+                       .incoming("Dinner?"))
+        XCTAssertEqual(ReplyToolApply.target(tool: .paraphrase, selectedID: "missing", drafts: drafts, incoming: "Dinner?"),
+                       .draft(id: "romantic", text: "Can't wait 💕"))
+        XCTAssertNil(ReplyToolApply.target(tool: .toneChanger, selectedID: nil, drafts: [], incoming: ""))
+        XCTAssertNil(ReplyToolApply.target(tool: .toneChanger, selectedID: nil, drafts: [("romantic", "")], incoming: "  "))
+    }
+
+    func testReplyDraftEdits() {
+        XCTAssertEqual(ReplyToolApply.appendContinuation(original: "Sounds good.", addition: "What time works?"),
+                       "Sounds good. What time works?")
+        XCTAssertEqual(ReplyToolApply.appendContinuation(original: "Sounds good.", addition: "Sounds good. What time works?"),
+                       "Sounds good. What time works?")
+        XCTAssertEqual(ReplyToolApply.appendContinuation(original: "Sounds good.", addition: ""), "Sounds good.")
+        let r = ReplyToolApply.replaceLastWord("See you tonight ", with: "soon")
+        XCTAssertEqual(r?.word, "tonight")
+        XCTAssertEqual(r?.text, "See you soon ")
+        XCTAssertEqual(ReplyToolApply.replaceLastWord("See you Tonight", with: "soon")?.text, "See you Soon")
+        XCTAssertNil(ReplyToolApply.replaceLastWord("   ", with: "soon"))
+    }
 }
