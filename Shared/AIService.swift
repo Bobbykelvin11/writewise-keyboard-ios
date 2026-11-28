@@ -216,87 +216,33 @@ enum AIService {
         return rules
     }
 
-    // MARK: AI Reply (three options)
+    // MARK: AI Reply (the styles you picked, written as you, with the conversation so far)
 
-    static let replyStyles: [(id: String, title: String, icon: String)] = [
-        ("friendly", "Friendly", "face.smiling"),
-        ("short", "Short", "bolt.fill"),
-        ("professional", "Professional", "briefcase.fill"),
-    ]
-
-    static func replyPrompt(_ message: String) -> String {
-        "You write replies for the person using a phone keyboard. Below is a message they received.\n"
-        + "Write exactly three different replies they could send back, in first person, in the same language as the message.\n"
-        + "Reply directly to what the message says or asks. No quotes, no emojis unless the message uses them, no explanations.\n"
-        + "Use exactly this format, one line each:\n"
-        + "Friendly: <a warm, natural reply, 1-2 sentences>\n"
-        + "Short: <a very short reply, under 10 words>\n"
-        + "Professional: <a polite, professional reply, 1-2 sentences>\n\n"
-        + "Message:\n\"\"\"\n\(message)\n\"\"\""
-    }
-
-    /// Parses "Friendly: …\nShort: …\nProfessional: …" (also while it's still streaming).
-    static func parseReplies(_ raw: String) -> [String: String] {
-        var out: [String: String] = [:]
-        var current: String?
-        for line in raw.components(separatedBy: .newlines) {
-            var l = line.trimmingCharacters(in: .whitespaces).replacingOccurrences(of: "**", with: "")
-            if l.hasPrefix("- ") { l.removeFirst(2) }
-            let lower = l.lowercased()
-            var matched = false
-            for s in replyStyles where lower.hasPrefix(s.id + ":") {
-                let body = l.split(separator: ":", maxSplits: 1).dropFirst().first.map(String.init) ?? ""
-                out[s.id] = clean(body)
-                current = s.id
-                matched = true
-                break
-            }
-            if !matched, let c = current, !l.isEmpty { out[c] = clean((out[c] ?? "") + " " + l) }
-        }
-        return out
-    }
-
-    static func templateReplies(_ message: String) -> [String: String] {
-        let m = message.lowercased()
-        if m.contains("thank") {
-            return ["friendly": "You're so welcome! Happy to help anytime.",
-                    "short": "Anytime!",
-                    "professional": "You're welcome. Please let me know if you need anything else."]
-        }
-        if m.contains("?") {
-            return ["friendly": "Good question! Let me check and I'll get back to you soon.",
-                    "short": "Let me check and get back to you.",
-                    "professional": "Thank you for asking. I'll look into it and get back to you shortly."]
-        }
-        return ["friendly": "Thanks so much for letting me know! Sounds good to me.",
-                "short": "Sounds good, thanks!",
-                "professional": "Thank you for the update. I'll follow up shortly."]
-    }
-
-    /// Streams three reply options; `update` runs on the main queue with the latest texts + engine name.
+    /// Streams one reply per selected style; `update` runs on the main queue with the latest texts + engine name.
     /// Order: Apple on-device model (streaming) -> your API -> templates.
-    static func generateReplies(to message: String, allowNetwork: Bool,
-                                update: @escaping ([String: String], String) -> Void) async {
+    static func generateReplies(styles: [String], history: [ConvoTurn], latest: String, draft: String, instruction: String,
+                                allowNetwork: Bool, update: @escaping ([String: String], String) -> Void) async {
         let s = SharedStore.shared
-        let prompt = replyPrompt(message)
+        let ids = ReplyCore.normalize(styles)
+        let prompt = ReplyCore.prompt(styles: ids, history: history, latest: latest, draft: draft, instruction: instruction)
         if (s.provider == .auto || s.provider == .onDevice) && onDeviceAvailable {
             #if canImport(FoundationModels)
             if #available(iOS 26.0, *) {
                 do {
-                    let session = LanguageModelSession(instructions: "You write short message replies. Follow the output format exactly.")
+                    let session = LanguageModelSession(instructions: ReplyCore.systemPrompt)
                     var last = ""
                     var shown = 0
                     for try await snapshot in session.streamResponse(to: prompt) {
                         last = snapshot.content
                         if last.count - shown < 8 { continue }      // coalesce tiny chunks
                         shown = last.count
-                        let parsed = parseReplies(last)
+                        let parsed = ReplyCore.parse(last, styles: ids)
                         DispatchQueue.main.async { update(parsed, "Apple on-device AI") }
                     }
-                    let final = parseReplies(last)
+                    let final = ReplyCore.parse(last, styles: ids)
                     if !final.isEmpty {
                         DispatchQueue.main.async { update(final, "Apple on-device AI") }
-                        if final.count == 3 { return }
+                        if final.count == ids.count { return }
                     }
                 } catch {
                     // fall through to the next engine
@@ -305,16 +251,16 @@ enum AIService {
             #endif
         }
         if s.provider != .offline && s.hasCustomEndpoint && allowNetwork {
-            if let raw = try? await runCustom(system: "Follow the output format exactly.", user: prompt) {
-                let p = parseReplies(raw)
+            if let raw = try? await runCustom(system: ReplyCore.systemPrompt, user: prompt, temperature: 0.85) {
+                let p = ReplyCore.parse(raw, styles: ids)
                 if !p.isEmpty {
                     let engine = "Your API · " + (s.model.isEmpty ? "default" : s.model)
                     DispatchQueue.main.async { update(p, engine) }
-                    if p.count == 3 { return }
+                    if p.count == ids.count { return }
                 }
             }
         }
-        let t = templateReplies(message)
+        let t = ReplyCore.templates(latest, styles: ids)
         DispatchQueue.main.async { update(t, "Quick replies (no AI available)") }
     }
 
@@ -356,23 +302,23 @@ enum AIService {
         return json["error"] as? String
     }
 
-    static func runCustom(system: String, user: String) async throws -> String {
+    static func runCustom(system: String, user: String, temperature: Double = 0.6) async throws -> String {
         let s = SharedStore.shared
         let model = s.model.trimmingCharacters(in: .whitespacesAndNewlines)
         do {
-            return try await chat(model: model.isEmpty ? "gpt-4o-mini" : model, system: system, user: user)
+            return try await chat(model: model.isEmpty ? "gpt-4o-mini" : model, system: system, user: user, temperature: temperature)
         } catch AIError.network(let msg) {
             // Groq retires models now and then: fall back to the small always-on model.
             let lower = msg.lowercased()
             if normalizedBase().contains("groq.com"), model != "llama-3.1-8b-instant",
                lower.contains("does not exist") || lower.contains("decommissioned") || lower.contains("not found") {
-                return try await chat(model: "llama-3.1-8b-instant", system: system, user: user)
+                return try await chat(model: "llama-3.1-8b-instant", system: system, user: user, temperature: temperature)
             }
             throw AIError.network(msg)
         }
     }
 
-    private static func chat(model: String, system: String, user: String) async throws -> String {
+    private static func chat(model: String, system: String, user: String, temperature: Double = 0.6) async throws -> String {
         let s = SharedStore.shared
         if s.apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !isLocalServer {
             throw AIError.network("API key is empty. Paste your key in WriteWise > Settings > AI > API key.")
@@ -385,7 +331,7 @@ enum AIService {
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         let body: [String: Any] = [
             "model": model,
-            "temperature": 0.6,
+            "temperature": temperature,
             "messages": [["role": "system", "content": system], ["role": "user", "content": user]],
         ]
         req.httpBody = try JSONSerialization.data(withJSONObject: body)

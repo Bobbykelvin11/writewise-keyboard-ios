@@ -6,7 +6,7 @@ enum ShiftState { case off, on, locked }
 
 enum KeyKind: Equatable {
     case char(String)
-    case shift, delete, page, symbols, globe, space, ret
+    case shift, delete, page, symbols, globe, emoji, space, ret
 }
 
 protocol KeyGridDelegate: AnyObject {
@@ -20,6 +20,7 @@ protocol KeyGridDelegate: AnyObject {
     func gridPageToggle()
     func gridSymbolsToggle()
     func gridGlobe()
+    func gridEmoji()
     func gridMoveCursor(_ offset: Int)
     func gridFeedback()
 }
@@ -90,8 +91,18 @@ final class KeyGridView: UIView, UIInputViewAudioFeedback {
     private var letterWeight: UIFont.Weight { boldKeys ? .semibold : .regular }
     private var specialWeight: UIFont.Weight { boldKeys ? .semibold : .regular }
     private var symbolWeight: UIImage.SymbolWeight { boldKeys ? .bold : .regular }
-    private let letterFontBold = UIFont.systemFont(ofSize: 25, weight: .semibold)
-    private let letterFontRegular = UIFont.systemFont(ofSize: 23, weight: .regular)
+    private var letterFontBold = UIFont.systemFont(ofSize: 26, weight: .semibold)
+    private var letterFontRegular = UIFont.systemFont(ofSize: 24, weight: .regular)
+    /// Key caps show capitals like the reference keyboard; what's typed still follows shift.
+    private var uppercaseLabels = true
+
+    func configureLook(letterSize: CGFloat, uppercaseLabels: Bool) {
+        let changed = letterFontBold.pointSize != letterSize || uppercaseLabels != self.uppercaseLabels
+        letterFontBold = UIFont.systemFont(ofSize: letterSize, weight: .semibold)
+        letterFontRegular = UIFont.systemFont(ofSize: letterSize - 2, weight: .regular)
+        self.uppercaseLabels = uppercaseLabels
+        if changed { updateLabels(); setNeedsLayout() }
+    }
 
     private var keys: [KeyCapView] = []
     private var hitRects: [CGRect] = []
@@ -212,7 +223,7 @@ final class KeyGridView: UIView, UIInputViewAudioFeedback {
     }
 
     private func bottomRow() -> [KeyKind] {
-        showGlobe ? [.page, .globe, .space, .ret] : [.page, .space, .ret]
+        showGlobe ? [.page, .emoji, .globe, .space, .ret] : [.page, .emoji, .space, .ret]
     }
 
     override func layoutSubviews() {
@@ -253,9 +264,9 @@ final class KeyGridView: UIView, UIInputViewAudioFeedback {
                 let mid = page == .letters ? unit : (W - 2 * side) / n
                 widths = [side] + Array(repeating: mid, count: row.count - 2) + [side]
             default:
-                let pageW = unit * 1.25, globeW = unit * 1.1, retW = unit * 2.2
-                let space = W - pageW - retW - (showGlobe ? globeW : 0)
-                widths = showGlobe ? [pageW, globeW, space, retW] : [pageW, space, retW]
+                let pageW = unit * 1.25, emojiW = unit * 1.15, globeW = unit * 1.1, retW = unit * 2.2
+                let space = W - pageW - emojiW - retW - (showGlobe ? globeW : 0)
+                widths = showGlobe ? [pageW, emojiW, globeW, space, retW] : [pageW, emojiW, space, retW]
             }
             let total = widths.reduce(0, +)
             var x = (W - total) / 2
@@ -277,7 +288,7 @@ final class KeyGridView: UIView, UIInputViewAudioFeedback {
             }
             for (i, slot) in slots.enumerated() {
                 let key = keys[idx]
-                key.frame = slot.insetBy(dx: 3, dy: 5.5)
+                key.frame = slot.insetBy(dx: 3, dy: rowH >= 58 ? 5 : 5.5)
                 // Hit areas cover the gaps: extend to midpoints between neighbours and to edges.
                 let left = i == 0 ? 0 : (slots[i - 1].maxX + slot.minX) / 2
                 let right = i == slots.count - 1 ? W : (slot.maxX + slots[i + 1].minX) / 2
@@ -305,6 +316,11 @@ final class KeyGridView: UIView, UIInputViewAudioFeedback {
         (page == .letters && shift != .off) ? s.uppercased() : s
     }
 
+    /// What the key cap shows (capitals when "Uppercase key labels" is on).
+    func capLabel(_ s: String) -> String {
+        (page == .letters && uppercaseLabels) ? s.uppercased() : display(s)
+    }
+
     func updateLabels() {
         bubbleLabel.font = .systemFont(ofSize: 34, weight: letterWeight)
         for k in keys {
@@ -317,8 +333,9 @@ final class KeyGridView: UIView, UIInputViewAudioFeedback {
             k.alpha = 1
             switch k.kind {
             case .char(let s):
-                k.label.text = display(s)
-                k.label.font = boldKeys ? letterFontBold : letterFontRegular
+                k.label.text = capLabel(s)
+                k.label.font = page == .letters ? (boldKeys ? letterFontBold : letterFontRegular)
+                    : UIFont.systemFont(ofSize: letterFontBold.pointSize - 1, weight: letterWeight)
                 k.alpha = trackpadOn ? 0.15 : 1
             case .shift:
                 let name = shift == .off ? "shift" : (shift == .on ? "shift.fill" : "capslock.fill")
@@ -334,12 +351,18 @@ final class KeyGridView: UIView, UIInputViewAudioFeedback {
                 k.label.font = .systemFont(ofSize: 16, weight: specialWeight)
             case .globe:
                 k.icon.image = UIImage(systemName: "globe", withConfiguration: UIImage.SymbolConfiguration(pointSize: 18, weight: symbolWeight))
+            case .emoji:
+                k.icon.image = UIImage(systemName: "face.smiling", withConfiguration: UIImage.SymbolConfiguration(pointSize: 20, weight: symbolWeight))
             case .space:
                 k.label.text = trackpadOn ? "" : "space"
                 k.label.font = .systemFont(ofSize: 16, weight: specialWeight)
             case .ret:
-                k.label.text = returnTitle
-                k.label.font = .systemFont(ofSize: 16, weight: returnAccent ? .semibold : specialWeight)
+                if returnAccent {
+                    k.label.text = returnTitle
+                    k.label.font = .systemFont(ofSize: 16, weight: .semibold)
+                } else {
+                    k.icon.image = UIImage(systemName: "return.left", withConfiguration: UIImage.SymbolConfiguration(pointSize: 18, weight: symbolWeight))
+                }
                 if returnAccent {
                     k.backgroundColor = theme.accent
                     k.label.textColor = .white
@@ -484,6 +507,8 @@ final class KeyGridView: UIView, UIInputViewAudioFeedback {
                     self.trackpadOn = true
                     self.delegate?.gridFeedback()
                 }
+            case .emoji:
+                delegate?.gridEmoji()
             case .globe, .ret:
                 break
             }
