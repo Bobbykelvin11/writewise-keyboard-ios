@@ -1,0 +1,134 @@
+import Foundation
+
+/// Which engine runs AI writing.
+enum AIProvider: String, CaseIterable, Identifiable {
+    case auto, onDevice, custom, offline
+    var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .auto: return "Auto (best available)"
+        case .onDevice: return "Apple on-device only"
+        case .custom: return "My API key / URL"
+        case .offline: return "Offline rules only"
+        }
+    }
+}
+
+struct AIPreset: Identifiable, Hashable {
+    let id: String
+    let name: String
+    let baseURL: String
+    let model: String
+    let note: String
+
+    static let all: [AIPreset] = [
+        AIPreset(id: "groq", name: "Groq (free tier)", baseURL: "https://api.groq.com/openai/v1", model: "llama-3.1-8b-instant", note: "Free key at console.groq.com"),
+        AIPreset(id: "openrouter", name: "OpenRouter", baseURL: "https://openrouter.ai/api/v1", model: "meta-llama/llama-3.3-70b-instruct:free", note: "Key at openrouter.ai. Models ending in :free cost nothing."),
+        AIPreset(id: "openai", name: "OpenAI", baseURL: "https://api.openai.com/v1", model: "gpt-4o-mini", note: "Paid key at platform.openai.com"),
+        AIPreset(id: "ollama", name: "Ollama (your computer)", baseURL: "http://192.168.1.10:11434/v1", model: "llama3.2", note: "Put your computer's IP. No key needed."),
+        AIPreset(id: "lmstudio", name: "LM Studio (your computer)", baseURL: "http://192.168.1.10:1234/v1", model: "local-model", note: "Start LM Studio's server. No key needed."),
+    ]
+}
+
+/// Settings shared between the app and the keyboard through an App Group.
+/// If the App Group isn't available (some sideload setups), each side falls back to its own storage.
+final class SharedStore {
+    static let shared = SharedStore()
+    static let defaultGroup = "group.com.bobbymedia.writewise"
+
+    let defaults: UserDefaults
+    let groupID: String?
+
+    private init() {
+        var candidates: [String] = []
+        if let alt = Bundle.main.object(forInfoDictionaryKey: "ALTAppGroups") as? [String] { candidates += alt }
+        candidates.append(SharedStore.defaultGroup)
+        var found: String?
+        for g in candidates where FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: g) != nil {
+            found = g
+            break
+        }
+        groupID = found
+        if let g = found, let d = UserDefaults(suiteName: g) {
+            defaults = d
+        } else {
+            defaults = .standard
+        }
+    }
+
+    var isShared: Bool { groupID != nil }
+
+    private func bool(_ key: String, _ def: Bool) -> Bool {
+        defaults.object(forKey: key) == nil ? def : defaults.bool(forKey: key)
+    }
+    private func string(_ key: String, _ def: String = "") -> String {
+        defaults.string(forKey: key) ?? def
+    }
+
+    var autocorrect: Bool { get { bool("autocorrect", true) } set { defaults.set(newValue, forKey: "autocorrect") } }
+    var autoCapitalize: Bool { get { bool("autoCapitalize", true) } set { defaults.set(newValue, forKey: "autoCapitalize") } }
+    var doubleSpacePeriod: Bool { get { bool("doubleSpacePeriod", true) } set { defaults.set(newValue, forKey: "doubleSpacePeriod") } }
+    var haptics: Bool { get { bool("haptics", true) } set { defaults.set(newValue, forKey: "haptics") } }
+    var sound: Bool { get { bool("sound", false) } set { defaults.set(newValue, forKey: "sound") } }
+    var liveChecks: Bool { get { bool("liveChecks", true) } set { defaults.set(newValue, forKey: "liveChecks") } }
+    var toneSuggestions: Bool { get { bool("toneSuggestions", true) } set { defaults.set(newValue, forKey: "toneSuggestions") } }
+    var inKeyboardMic: Bool {
+        get { bool("inKeyboardMic", true) }
+        set { defaults.set(newValue, forKey: "inKeyboardMic"); if newValue { micCrashed = false } }
+    }
+    var micCrashed: Bool { get { bool("micCrashed", false) } set { defaults.set(newValue, forKey: "micCrashed") } }
+    var micAttemptInProgress: Bool { get { bool("micAttempt", false) } set { defaults.set(newValue, forKey: "micAttempt") } }
+
+    var provider: AIProvider {
+        get { AIProvider(rawValue: string("provider", "auto")) ?? .auto }
+        set { defaults.set(newValue.rawValue, forKey: "provider") }
+    }
+    var baseURL: String { get { string("baseURL") } set { defaults.set(newValue, forKey: "baseURL") } }
+    var apiKey: String { get { string("apiKey") } set { defaults.set(newValue, forKey: "apiKey") } }
+    var model: String { get { string("model") } set { defaults.set(newValue, forKey: "model") } }
+    var translateLanguage: String { get { string("translateLanguage", "Spanish") } set { defaults.set(newValue, forKey: "translateLanguage") } }
+    var hasCustomEndpoint: Bool { !baseURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+
+    // MARK: Personal dictionary
+    var personalWords: [String] {
+        get { defaults.stringArray(forKey: "personalWords") ?? [] }
+        set { defaults.set(newValue, forKey: "personalWords") }
+    }
+    func addWord(_ w: String) {
+        let t = w.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !t.isEmpty else { return }
+        var a = personalWords
+        if !a.contains(where: { $0.caseInsensitiveCompare(t) == .orderedSame }) {
+            a.append(t)
+            personalWords = a.sorted { $0.lowercased() < $1.lowercased() }
+        }
+    }
+    func removeWord(_ w: String) {
+        personalWords = personalWords.filter { $0 != w }
+    }
+    func isPersonal(_ w: String) -> Bool {
+        let l = w.lowercased()
+        return personalWords.contains { $0.lowercased() == l }
+    }
+
+    // MARK: Dictation hand-off (app -> keyboard)
+    func setPendingDictation(_ text: String) {
+        defaults.set(text, forKey: "pendingDictation")
+        defaults.set(Date().timeIntervalSince1970, forKey: "pendingDictationAt")
+        defaults.synchronize()
+    }
+    func takePendingDictation(maxAge: TimeInterval = 900) -> String? {
+        defaults.synchronize()
+        guard let t = defaults.string(forKey: "pendingDictation"), !t.isEmpty else { return nil }
+        let at = defaults.double(forKey: "pendingDictationAt")
+        defaults.removeObject(forKey: "pendingDictation")
+        defaults.removeObject(forKey: "pendingDictationAt")
+        defaults.synchronize()
+        guard Date().timeIntervalSince1970 - at <= maxAge else { return nil }
+        return t
+    }
+    var awaitingDictationAt: Date? {
+        get { let v = defaults.double(forKey: "awaitingDictationAt"); return v > 0 ? Date(timeIntervalSince1970: v) : nil }
+        set { defaults.set(newValue?.timeIntervalSince1970 ?? 0, forKey: "awaitingDictationAt") }
+    }
+}

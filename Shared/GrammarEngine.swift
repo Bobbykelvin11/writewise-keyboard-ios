@@ -1,0 +1,379 @@
+import UIKit
+
+struct WritingIssue: Identifiable, Hashable {
+    enum Kind: String {
+        case spelling, grammar, punctuation, clarity
+        var label: String {
+            switch self {
+            case .spelling: return "Spelling"
+            case .grammar: return "Grammar"
+            case .punctuation: return "Punctuation"
+            case .clarity: return "Clarity"
+            }
+        }
+    }
+    let id = UUID()
+    let kind: Kind
+    /// Range in the checked text (UTF-16, NSString based).
+    let range: NSRange
+    let original: String
+    let replacement: String
+    let message: String
+}
+
+/// Offline spelling + grammar checker. Spelling uses UITextChecker, grammar uses hand-written rules.
+final class GrammarEngine {
+    static let shared = GrammarEngine()
+
+    private let checker = UITextChecker()
+    let language: String
+
+    private struct Rule {
+        let regex: NSRegularExpression
+        let kind: WritingIssue.Kind
+        let message: String
+        /// Returns the range to replace and the replacement, or nil to skip.
+        let fix: (NSTextCheckingResult, NSString) -> (NSRange, String)?
+    }
+    private var rules: [Rule] = []
+
+    init() {
+        let langs = UITextChecker.availableLanguages
+        language = langs.first(where: { $0 == "en_US" }) ?? langs.first(where: { $0.hasPrefix("en") }) ?? "en_US"
+        rules = GrammarEngine.makeRules()
+    }
+
+    // MARK: Word tables
+
+    static let contractions: [String: String] = [
+        "dont": "don't", "cant": "can't", "wont": "won't", "im": "I'm", "ive": "I've",
+        "didnt": "didn't", "doesnt": "doesn't", "isnt": "isn't", "wasnt": "wasn't", "arent": "aren't",
+        "werent": "weren't", "couldnt": "couldn't", "wouldnt": "wouldn't", "shouldnt": "shouldn't",
+        "havent": "haven't", "hasnt": "hasn't", "hadnt": "hadn't", "youre": "you're", "theyre": "they're",
+        "thats": "that's", "whats": "what's", "shes": "she's", "theres": "there's", "wheres": "where's",
+        "youve": "you've", "theyve": "they've", "weve": "we've", "youll": "you'll", "theyll": "they'll",
+        "wouldve": "would've", "couldve": "could've", "shouldve": "should've", "aint": "ain't",
+        "heres": "here's", "whos": "who's", "doesn": "doesn't", "didn": "didn't",
+    ]
+
+    static let typos: [String: String] = [
+        "teh": "the", "adn": "and", "recieve": "receive", "recieved": "received", "wierd": "weird",
+        "definately": "definitely", "definatly": "definitely", "seperate": "separate", "occured": "occurred",
+        "untill": "until", "wich": "which", "becuase": "because", "becasue": "because", "beleive": "believe",
+        "thier": "their", "freind": "friend", "freinds": "friends", "tommorow": "tomorrow", "tomorow": "tomorrow",
+        "goverment": "government", "enviroment": "environment", "accomodate": "accommodate", "alot": "a lot",
+        "realy": "really", "truely": "truly", "hte": "the", "taht": "that", "waht": "what",
+        "jsut": "just", "knwo": "know", "konw": "know", "ot": "to", "fo": "of", "yuo": "you", "ur": "your",
+        "pls": "please", "plz": "please", "thx": "thanks", "becaus": "because", "probaly": "probably",
+        "basicly": "basically", "finaly": "finally", "begining": "beginning", "calender": "calendar",
+        "embarass": "embarrass", "existance": "existence", "foriegn": "foreign", "occassion": "occasion",
+        "publically": "publicly", "neccessary": "necessary", "necesary": "necessary", "sucess": "success",
+    ]
+
+    static let nextWords: [String: [String]] = [
+        "i": ["am", "think", "will"], "thank": ["you", "God", "goodness"], "thanks": ["for", "so", "again"],
+        "how": ["are", "is", "do"], "are": ["you", "we", "they"], "you": ["are", "can", "for"],
+        "what": ["is", "are", "do"], "i'm": ["not", "going", "so"], "on": ["the", "my", "it"],
+        "in": ["the", "a", "my"], "to": ["be", "the", "do"], "see": ["you", "it", "the"],
+        "good": ["morning", "night", "luck"], "let": ["me", "us", "it"], "can": ["you", "I", "we"],
+        "will": ["be", "you", "do"], "have": ["a", "you", "to"], "it": ["is", "was", "will"],
+        "of": ["the", "course", "my"], "for": ["the", "you", "your"], "at": ["the", "home", "work"],
+        "the": ["best", "same", "first"], "please": ["let", "send", "call"], "talk": ["to", "soon", "later"],
+        "love": ["you", "it", "this"], "miss": ["you", "it", "the"], "is": ["a", "the", "it"],
+        "do": ["you", "not", "it"], "where": ["are", "is", "do"], "when": ["you", "I", "is"],
+        "are you": ["ok", "free", "coming"], "how's": ["it", "your", "everything"], "happy": ["birthday", "to", "new"],
+        "on my": ["way"], "see you": ["soon", "later", "tomorrow"], "let me": ["know", "see", "check"],
+        "good morning": ["!", "to", "everyone"], "looking": ["forward", "for", "at"], "forward": ["to"],
+    ]
+
+    // MARK: Helpers
+
+    static func trailingWord(_ s: String) -> String {
+        String(s.reversed().prefix(while: { $0.isLetter || $0 == "'" || $0 == "’" }).reversed())
+    }
+
+    /// Previous complete word(s) before the cursor, lowercased.
+    static func previousWords(_ s: String, count: Int) -> [String] {
+        let parts = s.lowercased().split(whereSeparator: { !($0.isLetter || $0 == "'" || $0 == "’") }).map(String.init)
+        return Array(parts.suffix(count))
+    }
+
+    static func isSentenceStart(_ before: String) -> Bool {
+        let t = before.trimmingCharacters(in: .whitespaces)
+        guard let last = t.last else { return true }
+        return ".!?\n".contains(last)
+    }
+
+    static func matchCase(_ new: String, like old: String) -> String {
+        guard !new.isEmpty, let f = old.first else { return new }
+        if new == "I" || new.hasPrefix("I'") { return new }
+        if old.count > 1 && old == old.uppercased() && old.rangeOfCharacter(from: .letters) != nil { return new.uppercased() }
+        if f.isUppercase { return new.prefix(1).uppercased() + new.dropFirst() }
+        return new
+    }
+
+    static func editDistance(_ a: String, _ b: String) -> Int {
+        let x = Array(a), y = Array(b)
+        if x.isEmpty { return y.count }
+        if y.isEmpty { return x.count }
+        var prev = Array(0...y.count)
+        for i in 1...x.count {
+            var cur = [i] + Array(repeating: 0, count: y.count)
+            for j in 1...y.count {
+                cur[j] = min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (x[i - 1] == y[j - 1] ? 0 : 1))
+            }
+            prev = cur
+        }
+        return prev[y.count]
+    }
+
+    static func needsAn(_ word: String) -> Bool? {
+        let w = word.lowercased()
+        guard w.count >= 1, let f = w.first, f.isLetter else { return nil }
+        if word.count > 1 && word == word.uppercased() { return nil } // acronyms depend on pronunciation
+        for p in ["hour", "honest", "honor", "honour", "heir", "herb"] where w.hasPrefix(p) { return true }
+        if w.hasPrefix("uni") {
+            let rest = w.dropFirst(3)
+            if let c = rest.first, "mnd".contains(c) { return true }
+            return false
+        }
+        for p in ["use", "usu", "uti", "ure", "eu", "ewe", "one", "once", "ufo", "uk", "ura", "uri"] where w.hasPrefix(p) { return false }
+        return "aeiou".contains(f)
+    }
+
+    private static func rx(_ p: String, _ ci: Bool = true) -> NSRegularExpression {
+        // Patterns are constants; force-try is safe and caught by testing.
+        return try! NSRegularExpression(pattern: p, options: ci ? [.caseInsensitive] : [])
+    }
+
+    private static func makeRules() -> [Rule] {
+        var r: [Rule] = []
+        func sub(_ ns: NSString, _ m: NSTextCheckingResult, _ i: Int) -> String {
+            let rg = m.range(at: i)
+            return rg.location == NSNotFound ? "" : ns.substring(with: rg)
+        }
+
+        // Repeated word: "the the"
+        r.append(Rule(regex: rx("\\b([A-Za-z']+)\\s+\\1\\b"), kind: .grammar, message: "Repeated word") { m, ns in
+            let w = sub(ns, m, 1)
+            if ["had", "that", "bye", "ha", "no", "yes", "very", "so", "really", "go"].contains(w.lowercased()) { return nil }
+            return (m.range, w)
+        })
+        // a / an
+        r.append(Rule(regex: rx("\\b(an?)\\s+([A-Za-z]+)"), kind: .grammar, message: "Use “a” or “an” to match the sound of the next word") { m, ns in
+            let art = sub(ns, m, 1), word = sub(ns, m, 2)
+            guard let wantAn = GrammarEngine.needsAn(word) else { return nil }
+            let isAn = art.lowercased() == "an"
+            if wantAn == isAn { return nil }
+            let fixed = wantAn ? "an" : "a"
+            return (m.range(at: 1), GrammarEngine.matchCase(fixed, like: art))
+        })
+        // lowercase i
+        r.append(Rule(regex: rx("(?<![A-Za-z'.’])i(?![A-Za-z.])", false), kind: .grammar, message: "Capitalize “I”") { m, _ in
+            (m.range, "I")
+        })
+        // Missing apostrophes
+        let cKeys = GrammarEngine.contractions.keys.sorted { $0.count > $1.count }.joined(separator: "|")
+        r.append(Rule(regex: rx("\\b(" + cKeys + ")\\b"), kind: .punctuation, message: "Add an apostrophe") { m, ns in
+            let w = sub(ns, m, 1)
+            guard let c = GrammarEngine.contractions[w.lowercased()] else { return nil }
+            return (m.range, GrammarEngine.matchCase(c, like: w))
+        })
+        // could of -> could have
+        r.append(Rule(regex: rx("\\b(could|would|should|must|might)\\s+(of)\\b"), kind: .grammar, message: "Use “have”, not “of”") { m, ns in
+            (m.range(at: 2), GrammarEngine.matchCase("have", like: sub(ns, m, 2)))
+        })
+        // then -> than
+        r.append(Rule(regex: rx("\\b(more|less|better|worse|rather|other|greater|smaller|bigger|larger|faster|slower|older|younger|higher|lower|easier|harder|taller|shorter|stronger|cheaper)\\s+(then)\\b"), kind: .grammar, message: "Use “than” for comparisons") { m, _ in
+            (m.range(at: 2), "than")
+        })
+        // your -> you're
+        r.append(Rule(regex: rx("\\b(your)\\s+(welcome|right|wrong|going|doing|being|not|so|very|too|awesome|amazing|crazy|kidding|joking|gonna|always|never|the best)\\b"), kind: .grammar, message: "Did you mean “you're” (you are)?") { m, ns in
+            (m.range(at: 1), GrammarEngine.matchCase("you're", like: sub(ns, m, 1)))
+        })
+        // their -> there / they're
+        r.append(Rule(regex: rx("\\b(their)\\s+(is|are|was|were)\\b"), kind: .grammar, message: "Did you mean “there”?") { m, ns in
+            (m.range(at: 1), GrammarEngine.matchCase("there", like: sub(ns, m, 1)))
+        })
+        r.append(Rule(regex: rx("\\b(their|there)\\s+(going|coming|doing|not|gonna|always|so|very)\\b"), kind: .grammar, message: "Did you mean “they're” (they are)?") { m, ns in
+            (m.range(at: 1), GrammarEngine.matchCase("they're", like: sub(ns, m, 1)))
+        })
+        // there -> their
+        r.append(Rule(regex: rx("\\b(there)\\s+(own|car|house|dog|cat|friends|family|phone|name|names|work|kids|parents|mom|dad|home|job|money)\\b"), kind: .grammar, message: "Did you mean “their” (belongs to them)?") { m, ns in
+            (m.range(at: 1), GrammarEngine.matchCase("their", like: sub(ns, m, 1)))
+        })
+        // its -> it's
+        r.append(Rule(regex: rx("\\b(its)\\s+(a|an|the|not|been|going|gonna|so|very|really|just|time|ok|okay|fine|true|over|late|raining|cold|hot)\\b"), kind: .grammar, message: "Did you mean “it's” (it is)?") { m, ns in
+            (m.range(at: 1), GrammarEngine.matchCase("it's", like: sub(ns, m, 1)))
+        })
+        r.append(Rule(regex: rx("\\b(it['’]s)\\s+own\\b"), kind: .grammar, message: "Use “its” for possession") { m, ns in
+            (m.range(at: 1), GrammarEngine.matchCase("its", like: sub(ns, m, 1)))
+        })
+        // alot
+        r.append(Rule(regex: rx("\\balot\\b"), kind: .spelling, message: "“A lot” is two words") { m, ns in
+            (m.range, GrammarEngine.matchCase("a lot", like: ns.substring(with: m.range)))
+        })
+        // double spaces
+        r.append(Rule(regex: rx("(?<=\\S) {2,}(?=\\S)"), kind: .punctuation, message: "Remove the extra space") { m, _ in
+            (m.range, " ")
+        })
+        // space before punctuation
+        r.append(Rule(regex: rx("(?<=[A-Za-z0-9]) +([,.!?;:])(?![)(DPp/\\\\3])"), kind: .punctuation, message: "Remove the space before punctuation") { m, ns in
+            (m.range, sub(ns, m, 1))
+        })
+        // capital at sentence start
+        r.append(Rule(regex: rx("(?:^|[.!?]\\s+|\\n\\s*)([a-z])", false), kind: .grammar, message: "Start the sentence with a capital letter") { m, ns in
+            let rg = m.range(at: 1)
+            // skip abbreviations like e.g. / i.e. / etc. / vs.
+            let head = ns.substring(to: m.range.location).lowercased()
+            for ab in ["e.g", "i.e", "etc", "vs", "approx", "mr", "mrs", "dr", "st"] where head.hasSuffix(ab) { return nil }
+            // skip URLs / emails
+            let tail = ns.substring(from: rg.location)
+            if let tok = tail.split(separator: " ").first {
+                let core = String(tok).trimmingCharacters(in: .punctuationCharacters)
+                if core.contains(".") || core.contains("@") || core.contains("/") { return nil }
+            }
+            return (rg, ns.substring(with: rg).uppercased())
+        })
+        return r
+    }
+
+    // MARK: Checking
+
+    /// - Parameters:
+    ///   - ignoreTrailingWord: don't flag the word the user is still typing.
+    ///   - endPunctuation: also check that the text ends with punctuation.
+    func check(_ text: String, ignoreTrailingWord: Bool = true, endPunctuation: Bool = false) -> [WritingIssue] {
+        let ns = text as NSString
+        guard ns.length > 0 else { return [] }
+        var issues: [WritingIssue] = []
+        let full = NSRange(location: 0, length: ns.length)
+        let typingTail = ignoreTrailingWord && !(text.last.map { $0.isWhitespace || $0.isPunctuation } ?? true)
+
+        func overlaps(_ r: NSRange) -> Bool {
+            issues.contains { NSIntersectionRange($0.range, r).length > 0 || ($0.range.location == r.location) }
+        }
+        func inTail(_ r: NSRange) -> Bool { typingTail && NSMaxRange(r) >= ns.length }
+
+        for rule in rules {
+            for m in rule.regex.matches(in: text, options: [], range: full) {
+                guard let res = rule.fix(m, ns) else { continue }
+                let rg = res.0, rep = res.1
+                if inTail(rg) || overlaps(rg) { continue }
+                let orig = ns.substring(with: rg)
+                if orig == rep { continue }
+                issues.append(WritingIssue(kind: rule.kind, range: rg, original: orig, replacement: rep, message: rule.message))
+            }
+        }
+
+        // Spelling
+        var offset = 0
+        var guard_ = 0
+        while offset < ns.length && guard_ < 200 {
+            guard_ += 1
+            let r = checker.rangeOfMisspelledWord(in: text, range: full, startingAt: offset, wrap: false, language: language)
+            if r.location == NSNotFound || r.length == 0 { break }
+            offset = NSMaxRange(r)
+            if inTail(r) || overlaps(r) { continue }
+            let word = ns.substring(with: r)
+            if SharedStore.shared.isPersonal(word) { continue }
+            if word.rangeOfCharacter(from: .decimalDigits) != nil { continue }
+            if word.count > 1 && word == word.uppercased() { continue }
+            if let f = word.first, f.isUppercase, !GrammarEngine.isSentenceStart(ns.substring(to: r.location)) { continue } // likely a name
+            let guesses = checker.guesses(forWordRange: r, in: text, language: language) ?? []
+            let lower = word.lowercased()
+            let best = GrammarEngine.typos[lower] ?? guesses.first
+            guard let g = best, g.lowercased() != lower else { continue }
+            issues.append(WritingIssue(kind: .spelling, range: r, original: word, replacement: GrammarEngine.matchCase(g, like: word), message: "Possible spelling mistake"))
+        }
+
+        // End punctuation
+        if endPunctuation {
+            let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let last = trimmed.last, last.isLetter || last.isNumber {
+                let lastSentence = trimmed.components(separatedBy: CharacterSet(charactersIn: ".!?\n")).last ?? ""
+                if lastSentence.split(separator: " ").count >= 3 {
+                    let tns = trimmed as NSString
+                    let wr = tns.rangeOfCharacter(from: CharacterSet.whitespacesAndNewlines, options: .backwards)
+                    let start = wr.location == NSNotFound ? 0 : NSMaxRange(wr)
+                    let rg = NSRange(location: start, length: tns.length - start)
+                    if !overlaps(rg) {
+                        let w = tns.substring(with: rg)
+                        let isQuestion = ["who", "what", "where", "when", "why", "how", "are", "is", "do", "does", "can", "could", "would", "will", "should", "did"].contains(lastSentence.trimmingCharacters(in: .whitespaces).split(separator: " ").first.map { $0.lowercased() } ?? "")
+                        issues.append(WritingIssue(kind: .punctuation, range: rg, original: w, replacement: w + (isQuestion ? "?" : "."), message: isQuestion ? "Add a question mark" : "Add a period at the end"))
+                    }
+                }
+            }
+        }
+        return issues.sorted { $0.range.location < $1.range.location }
+    }
+
+    func apply(_ issue: WritingIssue, to text: String) -> String {
+        let ns = text as NSString
+        guard NSMaxRange(issue.range) <= ns.length else { return text }
+        return ns.replacingCharacters(in: issue.range, with: issue.replacement)
+    }
+
+    func applyAll(_ issues: [WritingIssue], to text: String) -> String {
+        var t = text
+        for i in issues.sorted(by: { $0.range.location > $1.range.location }) { t = apply(i, to: t) }
+        return t
+    }
+
+    func fixAll(_ text: String, endPunctuation: Bool = false) -> String {
+        var t = text
+        for _ in 0..<3 {
+            let iss = check(t, ignoreTrailingWord: false, endPunctuation: endPunctuation)
+            if iss.isEmpty { break }
+            t = applyAll(iss, to: t)
+        }
+        return t
+    }
+
+    // MARK: Autocorrect & predictions
+
+    func autocorrection(for word: String) -> String? {
+        guard !word.isEmpty else { return nil }
+        let lower = word.lowercased()
+        if word == "i" { return "I" }
+        if SharedStore.shared.isPersonal(word) { return nil }
+        if let c = GrammarEngine.contractions[lower] { return GrammarEngine.matchCase(c, like: word) }
+        if let t = GrammarEngine.typos[lower], t != lower { return GrammarEngine.matchCase(t, like: word) }
+        guard word.count >= 3, word.allSatisfy({ $0.isLetter }), let f = word.first, f.isLowercase else { return nil }
+        let ns = word as NSString
+        let full = NSRange(location: 0, length: ns.length)
+        let r = checker.rangeOfMisspelledWord(in: word, range: full, startingAt: 0, wrap: false, language: language)
+        guard r.location != NSNotFound else { return nil }
+        guard let g = checker.guesses(forWordRange: full, in: word, language: language)?.first,
+              !g.contains(" "),
+              g.lowercased().first == lower.first else { return nil }
+        let limit = word.count > 6 ? 2 : 1
+        guard GrammarEngine.editDistance(lower, g.lowercased()) <= limit else { return nil }
+        return GrammarEngine.matchCase(g, like: word)
+    }
+
+    func predictions(context: String) -> [String] {
+        let partial = GrammarEngine.trailingWord(context)
+        let personal = SharedStore.shared.personalWords
+        if !partial.isEmpty {
+            var out: [String] = []
+            let lower = partial.lowercased()
+            for p in personal where p.lowercased().hasPrefix(lower) && p.lowercased() != lower { out.append(p) }
+            if let ac = autocorrection(for: partial), ac != partial { out.append(ac) }
+            let ns = partial as NSString
+            let comps = checker.completions(forPartialWordRange: NSRange(location: 0, length: ns.length), in: partial, language: language) ?? []
+            for c in comps where c.lowercased() != lower {
+                let mc = GrammarEngine.matchCase(c, like: partial)
+                if !out.contains(mc) { out.append(mc) }
+                if out.count >= 3 { break }
+            }
+            if out.count < 3 && !out.contains(partial) { out.insert("“\(partial)”", at: min(1, out.count)) }
+            return Array(out.prefix(3))
+        }
+        if GrammarEngine.isSentenceStart(context) { return ["I", "The", "Thanks"] }
+        let prev2 = GrammarEngine.previousWords(context, count: 2)
+        if prev2.count == 2, let n = GrammarEngine.nextWords[prev2.joined(separator: " ")] { return n }
+        if let p = prev2.last, let n = GrammarEngine.nextWords[p] { return n }
+        return ["the", "and", "to"]
+    }
+}
