@@ -33,8 +33,8 @@ enum ReplyCore {
                    guide: "a quick, natural reply of one short sentence"),
         ReplyStyle(id: "professional", title: "Professional", icon: "briefcase.fill",
                    guide: "polite, clear and professional, but still human"),
-        ReplyStyle(id: "myreply", title: "My Reply", icon: "person.fill",
-                   guide: "sound exactly like me, using my natural phrasing and any of my usual words listed below; same length and energy I usually use; no extra polish or assistant vibe"),
+        ReplyStyle(id: "humanreply", title: "Human Reply", icon: "person.fill",
+                   guide: "sound like a real person texting: casual and natural, with contractions (I'm, don't, yeah); no AI-sounding phrasing, no polish or assistant vibe; use my usual words listed below and match the voice of a recent message I sent if provided"),
         ReplyStyle(id: "engaging", title: "Engaging", icon: "bubble.left.and.text.bubble.right",
                    guide: "draw them in: react to what they said, show real interest, and end with a genuine question they can answer"),
         ReplyStyle(id: "latereply", title: "Sorry for the Late Reply", icon: "clock.arrow.circlepath",
@@ -43,20 +43,31 @@ enum ReplyCore {
                    guide: "a warm good-morning message; if they wrote something, greet them and reply to it; if there is no incoming message, write a standalone good morning they would want to receive"),
         ReplyStyle(id: "howsday", title: "How's Your Day", icon: "hand.wave",
                    guide: "check in and ask how their day is going; if they already said something, respond to it first, then ask about their day"),
+        ReplyStyle(id: "mydayupdate", title: "My Day Update", icon: "text.bubble",
+                   guide: "tell them how my day is going in a natural, first-person way (busy but good, what I just finished or have been up to, nothing invented in dramatic detail); if they wrote something, reply to that first, then share the update; if there is no incoming message, send the update as a standalone text"),
+        ReplyStyle(id: "greetings", title: "Greetings", icon: "hand.raised",
+                   guide: "a time-aware general greeting: hey or hi, and good afternoon or good evening when it fits the time of day, plus hope you're doing well; if they wrote something, greet them and lightly acknowledge it; if there is no incoming message, just send the greeting"),
     ]
-    /// On by default: the previous 4 defaults plus the 5 styles added in v1.10. Flirty, Short and Professional stay off until you turn them on.
-    static let defaultSelection = ["romantic", "keepgoing", "friendly", "detailed", "myreply", "engaging", "latereply", "goodmorning", "howsday"]
-    /// Style IDs introduced in v1.10 — enabled once for existing installs that never had them.
-    static let addedInV110 = ["myreply", "engaging", "latereply", "goodmorning", "howsday"]
+    /// On by default: the original 4, Human Reply, Engaging, Sorry for the Late Reply, Good Morning, How's Your Day, My Day Update and Greetings. Flirty, Short and Professional stay off until you turn them on.
+    static let defaultSelection = ["romantic", "keepgoing", "friendly", "detailed", "humanreply", "engaging", "latereply", "goodmorning", "howsday", "mydayupdate", "greetings"]
+    /// Style IDs introduced in v1.10 (My Reply was renamed to Human Reply; the old key is remapped).
+    static let addedInV110 = ["humanreply", "engaging", "latereply", "goodmorning", "howsday"]
+    /// Style IDs introduced in v1.10.1 — enabled once for existing installs that never had them.
+    static let addedInV1101 = ["mydayupdate", "greetings"]
     static let maxTurns = 20
     static let idleReset: Double = 12 * 3600
 
     static func style(_ id: String) -> ReplyStyle? { styles.first { $0.id == id } }
 
+    /// The v1.10 "My Reply" key becomes "Human Reply"; On state carries over.
+    static func remap(_ ids: [String]) -> [String] {
+        ids.map { $0 == "myreply" ? "humanreply" : $0 }
+    }
+
     /// Valid, de-duplicated styles in the canonical order. Empty is allowed (every style turned off).
     static func normalize(_ ids: [String]) -> [String] {
         var seen = Set<String>()
-        let valid = ids.filter { style($0) != nil && seen.insert($0).inserted }
+        let valid = remap(ids).filter { style($0) != nil && seen.insert($0).inserted }
         return styles.map(\.id).filter { valid.contains($0) }
     }
 
@@ -76,16 +87,24 @@ enum ReplyCore {
         set(id, on: !normalize(ids).contains(id), in: ids)
     }
 
-    /// Good Morning and How's Your Day can be written with no incoming message.
+    /// Good Morning, How's Your Day, My Day Update and Greetings can be written with no incoming message.
     static func canOpenWithoutMessage(_ ids: [String]) -> Bool {
-        normalize(ids).contains { $0 == "goodmorning" || $0 == "howsday" }
+        let openers: Set<String> = ["goodmorning", "howsday", "mydayupdate", "greetings"]
+        return normalize(ids).contains(where: { openers.contains($0) })
     }
 
-    /// One-time: turn on the v1.10 styles for people who already had a saved list.
-    static func migrateEnabled(_ stored: [String], alreadyMigrated: Bool) -> [String] {
-        if alreadyMigrated { return normalize(stored) }
+    /// One-time: turn on styles introduced in v1.10 / v1.10.1, and remap My Reply → Human Reply.
+    static func migrateEnabled(_ stored: [String], migratedV110: Bool, migratedV1101: Bool) -> [String] {
         var ids = stored
-        for id in addedInV110 where !ids.contains(id) { ids.append(id) }
+        if !migratedV110 {
+            for id in addedInV110 where !ids.contains(id) && !(id == "humanreply" && ids.contains("myreply")) {
+                ids.append(id)
+            }
+        }
+        ids = remap(ids)
+        if !migratedV1101 {
+            for id in addedInV1101 where !ids.contains(id) { ids.append(id) }
+        }
         return normalize(ids)
     }
 
@@ -143,8 +162,19 @@ enum ReplyCore {
     """
 
     /// The user message for the model: chat history, the latest message, styles and format.
+    static func currentHour() -> Int { Calendar.current.component(.hour, from: Date()) }
+
+    /// morning 5-11, afternoon 12-16, evening otherwise (17-4).
+    static func timeOfDay(hour: Int) -> String {
+        switch hour {
+        case 5..<12: return "morning"
+        case 12..<17: return "afternoon"
+        default: return "evening"
+        }
+    }
+
     static func prompt(styles ids: [String], history: [ConvoTurn], latest: String, draft: String, instruction: String,
-                       personalVocab: [String] = [], lastMe: String? = nil) -> String {
+                       personalVocab: [String] = [], lastMe: String? = nil, hour: Int? = nil) -> String {
         let chosen = normalize(ids).compactMap(style)
         var p = ""
         let log = transcript(history.filter { squash($0.text) != squash(latest) }, limit: 2500)
@@ -160,13 +190,20 @@ enum ReplyCore {
         if !d.isEmpty && squash(d) != squash(latest) { p += "What I've started typing (build on it): \(String(d.suffix(400)))\n\n" }
         let ins = instruction.trimmingCharacters(in: .whitespacesAndNewlines)
         if !ins.isEmpty { p += "My extra instruction for every reply: \(ins)\n\n" }
-        if chosen.contains(where: { $0.id == "myreply" }) {
+        if chosen.contains(where: { $0.id == "humanreply" }) {
             let words = personalVocab.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
             if !words.isEmpty { p += "Words and names I actually use (only if they fit naturally): \(words.prefix(20).joined(separator: ", "))\n" }
             if let me = lastMe?.trimmingCharacters(in: .whitespacesAndNewlines), !me.isEmpty {
                 p += "A recent message I sent (match this voice): \(String(me.suffix(300)))\n"
             }
-            p += "For My Reply especially: sound like me, not like a writing assistant.\n"
+            p += "For Human Reply especially: sound like a real person texting — casual, natural, contractions, no AI-sounding phrasing.\n"
+        }
+        if chosen.contains(where: { $0.id == "greetings" }) {
+            let tod = timeOfDay(hour: hour ?? currentHour())
+            p += "It's currently \(tod) on my phone. For Greetings, write a time-aware hello: hey or hi"
+            if tod == "afternoon" { p += ", say good afternoon" }
+            if tod == "evening" { p += ", say good evening" }
+            p += ", and hope they're doing well.\n"
         }
         p += "Write \(chosen.count) different replies I could send, one per style:\n"
         for s in chosen { p += "- \(s.title): \(s.guide)\n" }
@@ -189,7 +226,7 @@ enum ReplyCore {
             let lower = l.lowercased()
             var matched = false
             for s in chosen {
-                for label in [s.title.lowercased(), s.id] where lower.hasPrefix(label) {
+                for label in parseLabels(s) where lower.hasPrefix(label) {
                     let rest = lower.dropFirst(label.count).trimmingCharacters(in: .whitespaces)
                     guard rest.hasPrefix(":") else { continue }
                     let body = l.split(separator: ":", maxSplits: 1).dropFirst().first.map(String.init) ?? ""
@@ -214,10 +251,18 @@ enum ReplyCore {
     }
 
     /// Offline fallbacks so the panel is never empty.
-    static func templates(_ message: String, styles ids: [String], personalVocab: [String] = [], lastMe: String? = nil) -> [String: String] {
+    /// Title and id, plus the old "My Reply" name so a model still using it maps to Human Reply.
+    static func parseLabels(_ s: ReplyStyle) -> [String] {
+        var labels = [s.title.lowercased(), s.id]
+        if s.id == "humanreply" { labels.append("my reply") }
+        return labels
+    }
+
+    static func templates(_ message: String, styles ids: [String], personalVocab: [String] = [], lastMe: String? = nil, hour: Int? = nil) -> [String: String] {
         let m = message.lowercased()
         let q = m.contains("?")
         let thanks = m.contains("thank")
+        let h = hour ?? currentHour()
         var out: [String: String] = [:]
         for id in normalize(ids) {
             switch id {
@@ -237,8 +282,8 @@ enum ReplyCore {
                 out[id] = q ? "Let me check and get back to you!" : "Sounds good!"
             case "professional":
                 out[id] = q ? "Thanks for asking. I'll look into it and get back to you shortly." : "Thank you for the update. I'll follow up shortly."
-            case "myreply":
-                out[id] = myReplyTemplate(message, q: q, thanks: thanks, personalVocab: personalVocab, lastMe: lastMe)
+            case "humanreply":
+                out[id] = humanReplyTemplate(message, q: q, thanks: thanks, personalVocab: personalVocab, lastMe: lastMe)
             case "engaging":
                 out[id] = engagingTemplate(message, q: q, thanks: thanks)
             case "latereply":
@@ -247,6 +292,10 @@ enum ReplyCore {
                 out[id] = goodMorningTemplate(message, q: q)
             case "howsday":
                 out[id] = howsDayTemplate(message)
+            case "mydayupdate":
+                out[id] = myDayUpdateTemplate(message, q: q, thanks: thanks)
+            case "greetings":
+                out[id] = greetingsTemplate(message, hour: h)
             default: break
             }
         }
@@ -271,7 +320,7 @@ enum ReplyCore {
         return options[(h & 0x7fffffff) % options.count]
     }
 
-    private static func myReplyTemplate(_ message: String, q: Bool, thanks: Bool, personalVocab: [String], lastMe: String?) -> String {
+    private static func humanReplyTemplate(_ message: String, q: Bool, thanks: Bool, personalVocab: [String], lastMe: String?) -> String {
         let m = message.trimmingCharacters(in: .whitespacesAndNewlines)
         if m.isEmpty {
             return pick(["Hey, just wanted to say hi.", "Hey, what's up?", "Hey — thinking of you, hope you're good."], seed: "myreply-empty")
@@ -357,4 +406,47 @@ enum ReplyCore {
         }
         return pick(["Glad you texted. How's the rest of your day going?", "Nice to hear from you — how's your day been so far?", "Thanks for this. How's your day going?"], seed: m)
     }
+
+    private static func myDayUpdateTemplate(_ message: String, q: Bool, thanks: Bool) -> String {
+        let m = message.trimmingCharacters(in: .whitespacesAndNewlines)
+        if m.isEmpty {
+            return pick(["Day's been busy but good, just finished a bunch of stuff. How about you?",
+                         "Pretty decent day so far — stayed busy, but I'm in a good spot.",
+                         "It's been one of those days, busy but fine. Just wrapping a few things up."], seed: "mdu-empty")
+        }
+        if thanks {
+            return pick(["Of course! Day's been busy but good here, just finished a few things.",
+                         "Anytime. Mine's been busy but good — just wrapped a few things up."], seed: m + "t")
+        }
+        let snip = snippet(m, max: 36)
+        let quoted = !snip.isEmpty && snip.count <= 36 && !snip.contains("…")
+        if q {
+            return quoted
+                ? pick(["Yeah, let me think on “\(snip)”. Day's been busy but good on my end — just wrapped a few things up.",
+                        "Good question about “\(snip)”, I'll come back to it. Pretty decent day here, just finished a few things."], seed: m + "q")
+                : pick(["Yeah, let me think on that. Day's been busy but good on my end — just wrapped a few things up.",
+                        "Good question, I'll come back to it. Pretty decent day here, just finished a few things."], seed: m + "q")
+        }
+        if quoted {
+            return pick(["Nice, just saw this about “\(snip)”. Day's been busy but good, just finished a few things. How's yours going?",
+                         "Glad you texted about “\(snip)”. Pretty decent day so far — stayed busy, but I'm in a good spot."], seed: m)
+        }
+        return pick(["Nice, glad you texted. Day's been busy but good, just finished a few things. How's yours going?",
+                     "Glad you texted. Pretty decent day so far — stayed busy, but I'm in a good spot."], seed: m)
+    }
+
+    private static func greetingsTemplate(_ message: String, hour: Int) -> String {
+        let m = message.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hello = pick(["Hey", "Hi"], seed: m + "\(hour)")
+        let well = "hope you're doing well"
+        let greet: String
+        switch timeOfDay(hour: hour) {
+        case "afternoon": greet = "\(hello), good afternoon — \(well)."
+        case "evening": greet = "\(hello), good evening, \(well)."
+        default: greet = "\(hello), \(well)."
+        }
+        if m.isEmpty { return greet }
+        return String(greet.dropLast()) + " Just saw this."
+    }
+
 }

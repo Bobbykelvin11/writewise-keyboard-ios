@@ -3,21 +3,24 @@ import XCTest
 
 final class ReplyCoreTests: XCTestCase {
     func testDefaultStyles() {
-        XCTAssertEqual(ReplyCore.styles.count, 12)
+        XCTAssertEqual(ReplyCore.styles.count, 14)
         XCTAssertEqual(ReplyCore.styles.map(\.id), [
             "romantic", "keepgoing", "friendly", "detailed", "flirty", "short", "professional",
-            "myreply", "engaging", "latereply", "goodmorning", "howsday"
+            "humanreply", "engaging", "latereply", "goodmorning", "howsday", "mydayupdate", "greetings"
         ])
-        XCTAssertEqual(ReplyCore.styles.suffix(5).map(\.title), [
-            "My Reply", "Engaging", "Sorry for the Late Reply", "Good Morning", "How's Your Day"
+        XCTAssertEqual(ReplyCore.styles.suffix(7).map(\.title), [
+            "Human Reply", "Engaging", "Sorry for the Late Reply", "Good Morning", "How's Your Day",
+            "My Day Update", "Greetings"
         ])
-        XCTAssertEqual(ReplyCore.styles.suffix(5).map(\.icon), [
-            "person.fill", "bubble.left.and.text.bubble.right", "clock.arrow.circlepath", "sun.max.fill", "hand.wave"
+        XCTAssertEqual(ReplyCore.styles.suffix(7).map(\.icon), [
+            "person.fill", "bubble.left.and.text.bubble.right", "clock.arrow.circlepath", "sun.max.fill", "hand.wave",
+            "text.bubble", "hand.raised"
         ])
         XCTAssertEqual(ReplyCore.normalize([]), [])
+        XCTAssertEqual(ReplyCore.normalize(["myreply"]), ["humanreply"])   // old key carries On over
         XCTAssertEqual(ReplyCore.defaultSelection, [
             "romantic", "keepgoing", "friendly", "detailed",
-            "myreply", "engaging", "latereply", "goodmorning", "howsday"
+            "humanreply", "engaging", "latereply", "goodmorning", "howsday", "mydayupdate", "greetings"
         ])
         XCTAssertFalse(ReplyCore.defaultSelection.contains("flirty"))
         XCTAssertEqual(ReplyCore.normalize(ReplyCore.defaultSelection), ReplyCore.defaultSelection)
@@ -26,11 +29,12 @@ final class ReplyCoreTests: XCTestCase {
     func testSetOnOffHasNoLimit() {
         var s = ReplyCore.defaultSelection
         s = ReplyCore.set("flirty", on: true, in: s)
-        XCTAssertEqual(s.count, 10)
+        XCTAssertEqual(s.count, 12)
         XCTAssertTrue(s.contains("flirty"))
         s = ReplyCore.set("short", on: true, in: s)
         s = ReplyCore.set("professional", on: true, in: s)
-        XCTAssertEqual(s, ReplyCore.styles.map(\.id))          // all 12 can be on
+        XCTAssertEqual(s, ReplyCore.styles.map(\.id))          // all 14 can be on
+        XCTAssertEqual(s.count, 14)
         XCTAssertEqual(ReplyCore.set("romantic", on: false, in: ["romantic"]), [])
         XCTAssertEqual(ReplyCore.toggle("short", in: ["short"]), [])
         XCTAssertEqual(ReplyCore.toggle("romantic", in: []), ["romantic"])
@@ -39,16 +43,27 @@ final class ReplyCoreTests: XCTestCase {
 
     func testMigrateEnablesNewStylesOnce() {
         let old = ["romantic", "keepgoing", "friendly", "detailed"]
-        let first = ReplyCore.migrateEnabled(old, alreadyMigrated: false)
-        XCTAssertEqual(first, old + ReplyCore.addedInV110)
-        let afterUserTurnsOff = ReplyCore.migrateEnabled(["romantic"], alreadyMigrated: true)
-        XCTAssertEqual(afterUserTurnsOff, ["romantic"])       // don't turn new ones back on
-        XCTAssertEqual(ReplyCore.migrateEnabled(ReplyCore.defaultSelection, alreadyMigrated: false), ReplyCore.defaultSelection)
+        let first = ReplyCore.migrateEnabled(old, migratedV110: false, migratedV1101: false)
+        XCTAssertEqual(first, old + ReplyCore.addedInV110 + ReplyCore.addedInV1101)
+        // already on 1.10 with My Reply on: rename carries On over, and the two new styles turn on once
+        let fromMyReply = ReplyCore.migrateEnabled(["romantic", "myreply"], migratedV110: true, migratedV1101: false)
+        XCTAssertEqual(fromMyReply, ["romantic", "humanreply", "mydayupdate", "greetings"])
+        XCTAssertFalse(fromMyReply.contains("myreply"))
+        // My Reply was off: Human Reply stays off; new styles still turn on once
+        let myReplyOff = ReplyCore.migrateEnabled(["romantic"], migratedV110: true, migratedV1101: false)
+        XCTAssertEqual(myReplyOff, ["romantic", "mydayupdate", "greetings"])
+        XCTAssertFalse(myReplyOff.contains("humanreply"))
+        // already fully migrated: don't turn anything back on
+        let after = ReplyCore.migrateEnabled(["romantic"], migratedV110: true, migratedV1101: true)
+        XCTAssertEqual(after, ["romantic"])
+        XCTAssertEqual(ReplyCore.migrateEnabled(ReplyCore.defaultSelection, migratedV110: false, migratedV1101: false), ReplyCore.defaultSelection)
     }
 
     func testCanOpenWithoutMessage() {
         XCTAssertTrue(ReplyCore.canOpenWithoutMessage(["goodmorning"]))
         XCTAssertTrue(ReplyCore.canOpenWithoutMessage(["howsday", "short"]))
+        XCTAssertTrue(ReplyCore.canOpenWithoutMessage(["mydayupdate"]))
+        XCTAssertTrue(ReplyCore.canOpenWithoutMessage(["greetings"]))
         XCTAssertFalse(ReplyCore.canOpenWithoutMessage(["romantic", "friendly"]))
         XCTAssertFalse(ReplyCore.canOpenWithoutMessage([]))
     }
@@ -77,9 +92,11 @@ final class ReplyCoreTests: XCTestCase {
         XCTAssertTrue(p.contains("Keep it going: <reply>"))
         XCTAssertFalse(p.contains("Professional: <reply>"))
         XCTAssertFalse(ReplyCore.systemPrompt.contains("As an AI,"))
-        let mine = ReplyCore.prompt(styles: ["myreply"], history: h, latest: "Dinner?", draft: "", instruction: "",
+        let mine = ReplyCore.prompt(styles: ["humanreply"], history: h, latest: "Dinner?", draft: "", instruction: "",
                                     personalVocab: ["dude", "lol"], lastMe: "yeah I'm down lol")
-        XCTAssertTrue(mine.contains("dude") && mine.contains("yeah I'm down lol") && mine.contains("sound like me"))
+        XCTAssertTrue(mine.contains("dude") && mine.contains("yeah I'm down lol") && mine.contains("real person texting"))
+        let greetP = ReplyCore.prompt(styles: ["greetings"], history: [], latest: "", draft: "", instruction: "", hour: 15)
+        XCTAssertTrue(greetP.contains("afternoon") && greetP.contains("Greetings: <reply>"))
         let bare = ReplyCore.prompt(styles: ["goodmorning"], history: [], latest: "", draft: "", instruction: "")
         XCTAssertTrue(bare.contains("no incoming message"))
         XCTAssertTrue(bare.contains("Good Morning: <reply>"))
@@ -93,23 +110,30 @@ final class ReplyCoreTests: XCTestCase {
         for tonight?
         - Friendly: Sounds fun!
         3. Detailed: I had such a long day.
-        My Reply: Yeah I'm down, let's do it.
+        Human Reply: Yeah I'm down, let's do it.
         Engaging: Ooh nice, what time were you thinking?
         Sorry for the Late Reply: Sorry I'm just getting back to you — yes I'm free.
         Good Morning: Good morning ☀️ just saw this, hope your day's starting well.
         How's Your Day: Glad you texted. How's the rest of your day going?
+        My Day Update: Day's been busy but good, just finished a few things.
+        Greetings: Hey, good afternoon — hope you're doing well.
         """
-        let ids = ["romantic", "keepgoing", "friendly", "detailed", "myreply", "engaging", "latereply", "goodmorning", "howsday"]
+        let ids = ["romantic", "keepgoing", "friendly", "detailed", "humanreply", "engaging", "latereply", "goodmorning", "howsday", "mydayupdate", "greetings"]
         let r = ReplyCore.parse(raw, styles: ids)
         XCTAssertEqual(r["romantic"], "Aww you're the sweetest 🥰 I can't wait to see you.")
         XCTAssertEqual(r["keepgoing"], "Haha same! So what's the plan for tonight?")
         XCTAssertEqual(r["friendly"], "Sounds fun!")
         XCTAssertEqual(r["detailed"], "I had such a long day.")
-        XCTAssertEqual(r["myreply"], "Yeah I'm down, let's do it.")
+        XCTAssertEqual(r["humanreply"], "Yeah I'm down, let's do it.")
         XCTAssertEqual(r["engaging"], "Ooh nice, what time were you thinking?")
         XCTAssertEqual(r["latereply"], "Sorry I'm just getting back to you — yes I'm free.")
         XCTAssertEqual(r["goodmorning"], "Good morning ☀️ just saw this, hope your day's starting well.")
         XCTAssertEqual(r["howsday"], "Glad you texted. How's the rest of your day going?")
+        XCTAssertEqual(r["mydayupdate"], "Day's been busy but good, just finished a few things.")
+        XCTAssertEqual(r["greetings"], "Hey, good afternoon — hope you're doing well.")
+        // old "My Reply:" label still maps to Human Reply
+        let alias = ReplyCore.parse("My Reply: yeah I'm down lol", styles: ["humanreply"])
+        XCTAssertEqual(alias["humanreply"], "yeah I'm down lol")
     }
 
     func testTemplatesCoverSelectionAndUseTheMessage() {
@@ -123,10 +147,25 @@ final class ReplyCoreTests: XCTestCase {
         XCTAssertTrue(all["howsday"]!.lowercased().contains("day"))
         XCTAssertTrue(all["engaging"]!.contains("?"))
         // empty incoming: Good Morning and How's Your Day still produce a standalone message
-        let bare = ReplyCore.templates("", styles: ["goodmorning", "howsday", "latereply", "myreply", "engaging"])
-        XCTAssertEqual(bare.count, 5)
+        XCTAssertTrue(all["mydayupdate"]!.lowercased().contains("day"))
+        let bare = ReplyCore.templates("", styles: ["goodmorning", "howsday", "latereply", "humanreply", "engaging", "mydayupdate", "greetings"], hour: 8)
+        XCTAssertEqual(bare.count, 7)
         XCTAssertTrue(bare["goodmorning"]!.lowercased().contains("morning"))
         XCTAssertTrue(bare["howsday"]!.contains("?"))
+        XCTAssertTrue(bare["mydayupdate"]!.lowercased().contains("day"))
+        XCTAssertTrue(bare["greetings"]!.lowercased().contains("hope you're doing well") || bare["greetings"]!.lowercased().contains("hope you’re doing well"))
+        let aft = ReplyCore.templates("", styles: ["greetings"], hour: 15)["greetings"]!
+        XCTAssertTrue(aft.lowercased().contains("afternoon"))
+        let eve = ReplyCore.templates("", styles: ["greetings"], hour: 20)["greetings"]!
+        XCTAssertTrue(eve.lowercased().contains("evening"))
+        let morn = ReplyCore.templates("", styles: ["greetings"], hour: 8)["greetings"]!
+        XCTAssertFalse(morn.lowercased().contains("afternoon"))
+        XCTAssertFalse(morn.lowercased().contains("evening"))
+        XCTAssertTrue(morn.hasPrefix("Hey") || morn.hasPrefix("Hi"))
+        // with a message, My Day Update replies and then gives the update
+        let upd = ReplyCore.templates("Want to get dinner tonight?", styles: ["mydayupdate"])["mydayupdate"]!
+        XCTAssertTrue(upd.lowercased().contains("day") || upd.lowercased().contains("busy"))
+        XCTAssertTrue(upd.lowercased().contains("dinner") || upd.lowercased().contains("texted") || upd.lowercased().contains("question") || upd.lowercased().contains("saw"))
         // same seed keeps the same wording; different messages can differ
         XCTAssertEqual(ReplyCore.templates("hello there!", styles: ["engaging"])["engaging"],
                        ReplyCore.templates("hello there!", styles: ["engaging"])["engaging"])
