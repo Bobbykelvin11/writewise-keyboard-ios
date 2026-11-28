@@ -26,16 +26,18 @@ struct FeatureOrderScreen: View {
 
 struct TextPrefsScreen: View {
     @State private var prefs = SharedStore.shared.textPrefs
+    @State private var replyStyles = SharedStore.shared.replyStyleIDs
 
     var body: some View {
         ScrollView {
-            TextPrefsForm(prefs: $prefs).padding()
-            Text("Used by Write and Reply in the keyboard's AI panel. If it doesn't reach the keyboard (free Apple ID sideloads can't share settings), set it from Text Preferences in the keyboard.")
+            TextPrefsForm(prefs: $prefs, replyStyles: $replyStyles).padding()
+            Text("Used by Write and Reply in the keyboard's AI panel. If it doesn't reach the keyboard (free Apple ID sideloads can't share settings), set it from Text Preferences or hold the W badge in the keyboard.")
                 .font(.footnote).foregroundColor(.secondary).padding(.horizontal)
         }
         .navigationTitle("Text Preferences")
         .navigationBarTitleDisplayMode(.inline)
         .onChange(of: prefs) { p in SharedStore.shared.textPrefs = p }
+        .onChange(of: replyStyles) { v in SharedStore.shared.replyStyleIDs = v }
     }
 }
 

@@ -247,6 +247,11 @@ final class SettingsModel: ObservableObject {
 
     func toggleReplyStyle(_ id: String) { replyStyles = ReplyCore.toggle(id, in: replyStyles) }
 
+    func replyStyleBinding(_ id: String) -> Binding<Bool> {
+        Binding(get: { replyStyles.contains(id) },
+                set: { on in replyStyles = ReplyCore.set(id, on: on, in: replyStyles) })
+    }
+
     func addWord(_ w: String) { s.addWord(w); words = s.personalWords }
     func removeWords(at offsets: IndexSet) {
         for i in offsets { s.removeWord(words[i]) }
@@ -294,18 +299,15 @@ struct SettingsView: View {
                 }
                 Section {
                     ForEach(ReplyCore.styles, id: \.id) { st in
-                        Button { m.toggleReplyStyle(st.id) } label: {
-                            HStack {
-                                Label(st.title, systemImage: st.icon).foregroundColor(.primary)
-                                Spacer()
-                                if m.replyStyles.contains(st.id) { Image(systemName: "checkmark").foregroundColor(Brand.accent) }
-                            }
+                        Toggle(isOn: m.replyStyleBinding(st.id)) {
+                            Label(st.title, systemImage: st.icon)
                         }
+                        .tint(Brand.accent)
                     }
                 } header: {
-                    Text("AI Reply styles (pick up to 4)")
+                    Text("AI Reply styles")
                 } footer: {
-                    Text("Replies are written as you, match the length and energy of the message, and remember the conversation (kept only on this iPhone; clear it from the reply panel). You can also tap the styles right in the keyboard. The keyboard's AI Reply panel also shows Tone Changer, Continue Text, Check Grammar, Ask AI, Translate, Paraphrase and Find Synonyms (in your Feature Order) so you can change a reply before inserting it.")
+                    Text("Turn a style on to show it as a chip in the keyboard's AI Reply panel and write a reply in that style. Turn it off to hide it from the keyboard; it stays listed here. There is no limit — you can have every style on. Replies are written as you, match the length and energy of the message, and remember the conversation (kept only on this iPhone; clear it from the reply panel). If these don't reach the keyboard (free Apple ID sideloads can't share settings), hold the W badge and use the AI Reply style toggles there. The keyboard's AI Reply panel also shows Tone Changer, Continue Text, Check Grammar, Ask AI, Translate, Paraphrase and Find Synonyms (in your Feature Order) so you can change a reply before inserting it.")
                 }
                 Section {
                     NavigationLink { FeatureOrderScreen() } label: {
