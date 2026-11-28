@@ -1,4 +1,4 @@
-## v1.11.2 (15) — strip above the keys, sparkle into the field, Auto Grammar, Voice Mode, My Voice (Nov 28, 2026, ~10:30 AM EST)
+## v1.11.2 (15) — strip above the keys, sparkle into the field, Auto Grammar, Voice Mode, My Voice (Nov 28, 2026, ~10:14 AM EST)
 - Supersedes the rejected 60–65% overlay commits (67c7f9a, 154c189). Letter keys stay visible. Menu, Reply, AI previews, the voice transcript and Undo/Fixed live in a modest strip (~52 pt compact, 136 pt with content) above the keys. The old full-height overlay is hidden.
 - Sparkle (and summarize, when the field text is long) reads the host message field via textDocumentProxy (selection, otherwise a chunked caret walk of the draft) and writes the result directly into the field, streaming when on-device AI can. It does not use the clipboard and does not preview in a panel. Tap again to regenerate from the saved original. Undo is a compact strip plus a long-press on sparkle.
 - Logo menu tools still preview in the strip; nothing is changed until Apply. Reply style chips stay in the strip.
@@ -7,7 +7,9 @@
 - My words: user-edited heard→meant list in Settings, also used for repair and hints. My Voice: JSON in the App Group container when available, otherwise the current app/keyboard Application Support folder (and a UserDefaults backup). Learns inserted transcripts, frequent phrases, and from→to edits made within a few seconds after insert. Feeds hints, the repair map, and AI style examples. Viewable and clearable in Settings.
 - 80 DictationCore tests pass locally (including Auto Grammar, Pidgin, and Voice Memory). Not tested on a physical iPhone.
 - Honest limits: keyboards only see a limited window around the cursor, so a very long field may not be fully read or replaced; en-NG may be unavailable; App Group / My Voice may not sync on a free Apple ID sideload; Pidgin maps and ASR repair are incomplete; Auto Grammar is conservative and will miss many errors on purpose so slang is not mangled.
-- IPA / run details: pending CI after this push.
+- Run https://github.com/Bobbykelvin11/writewise-keyboard-ios/actions/runs/46158549598 green (commit ce1fdeff) on the first complete build. Intermediate runs 46158506620 / 46158518120 / 46158528821 / 46158538639 cancelled. The earlier rejected 60% overlay IPA (run 46156628464, commit 154c189) is not this release.
+- IPA /workspace/ipa/WriteWise.ipa 2,005,590 bytes, sha256 1fd293f478fc0f8e382e9b8aee76266bc6f5c4bbbc11a878dffe1106c81f59dc, 1.11.2 (15) both bundles. 80 tests pass.
+
 
 
 ## v1.8.0 (9) — added scope: AI tools, Write | Reply, In-app Features (Nov 28, 2026, ~5:38 AM EST)
