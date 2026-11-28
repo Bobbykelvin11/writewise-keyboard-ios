@@ -58,8 +58,8 @@ final class KeyboardViewController: UIInputViewController {
             grid.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             grid.trailingAnchor.constraint(equalTo: view.trailingAnchor),
             gridHeightC,
-            overlayHost.view.topAnchor.constraint(equalTo: grid.topAnchor),
-            overlayHost.view.bottomAnchor.constraint(equalTo: grid.bottomAnchor),
+            overlayHost.view.topAnchor.constraint(equalTo: topHost.view.bottomAnchor),
+            overlayHost.view.bottomAnchor.constraint(equalTo: view.bottomAnchor),
             overlayHost.view.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             overlayHost.view.trailingAnchor.constraint(equalTo: view.trailingAnchor),
             totalHeight,
@@ -67,15 +67,30 @@ final class KeyboardViewController: UIInputViewController {
         grid.apply(theme: KeyTheme(dark: false))
     }
 
+    /// Panel height is about 62% of the screen, never shorter than the normal keyboard.
+    func expandedPanelHeight() -> CGFloat {
+        let screen = view.window?.windowScene?.screen.bounds.height
+            ?? view.window?.screen.bounds.height
+            ?? UIScreen.main.bounds.height
+        let target = (screen * 0.62).rounded()
+        return min(max(target, screen * 0.60), screen * 0.65)
+    }
+
     /// Only called when panels / prompt change, never per keystroke.
     func layoutForState() {
         let ui = model.ui
         let top = Self.toolbarHeight + (ui.promptFocused ? Self.promptHeight : 0)
-        if topHeight.constant != top {
-            topHeight.constant = top
-            totalHeight.constant = top + gridHeight
-        }
         let showOverlay = ui.panel != .none && !ui.promptFocused
+        let body = showOverlay ? max(expandedPanelHeight() - top, gridHeight) : gridHeight
+        let total = top + body
+        if topHeight.constant != top || totalHeight.constant != total {
+            topHeight.constant = top
+            totalHeight.constant = total
+            UIView.animate(withDuration: 0.28, delay: 0, options: [.curveEaseInOut, .allowUserInteraction, .beginFromCurrentState]) {
+                self.view.superview?.layoutIfNeeded()
+                self.view.layoutIfNeeded()
+            }
+        }
         guard let ov = overlayHost.view, ov.isHidden == showOverlay else { return }
         if showOverlay {
             ov.alpha = 0
@@ -98,7 +113,7 @@ final class KeyboardViewController: UIInputViewController {
         guard isViewLoaded, gridHeightC != nil, h != gridHeight else { return }
         gridHeight = h
         gridHeightC.constant = h
-        totalHeight.constant = topHeight.constant + h
+        layoutForState()
         grid.setNeedsLayout()
     }
 
@@ -129,10 +144,16 @@ final class KeyboardViewController: UIInputViewController {
         }
     }
 
+    override func viewWillTransition(to size: CGSize, with coordinator: UIViewControllerTransitionCoordinator) {
+        super.viewWillTransition(to: size, with: coordinator)
+        coordinator.animate(alongsideTransition: { _ in self.layoutForState() })
+    }
+
     override func viewWillAppear(_ animated: Bool) {
         super.viewWillAppear(animated)
         model.willAppear()
         model.checkPendingDictation()
+        layoutForState()
     }
 
     override func viewDidAppear(_ animated: Bool) {

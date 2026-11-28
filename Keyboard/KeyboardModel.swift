@@ -2,6 +2,22 @@ import UIKit
 import SwiftUI
 
 enum KBPanel: Equatable { case none, issues, assistant, dictation, reply, settings, menu, summary }
+
+/// What the AI panels will act on, in the host text field first.
+enum TextSourceKind: Equatable {
+    case selected, draft, copied, empty
+    var title: String {
+        switch self {
+        case .selected: return "Selected"
+        case .draft: return "Your draft"
+        case .copied: return "Copied message"
+        case .empty: return "Your text"
+        }
+    }
+    /// True when the text lives in the host field (Replace should be the primary action).
+    var isInField: Bool { self == .selected || self == .draft }
+}
+
 enum PromptTarget: Equatable { case ai, reply, ask }
 /// Extra chip row under the AI tools (Tone Changer tones, Translate languages).
 enum ToolPicker: Equatable { case none, tone, translate }
@@ -91,7 +107,11 @@ final class UIState: ObservableObject {
     @Published var summaryBusy = false
     @Published var summaryError: String?
     @Published var summaryCanImprove = false
+    /// The text the open panel will act on (selection, then draft, then copied message).
+    @Published var sourceText = ""
+    @Published var sourceKind: TextSourceKind = .empty
 }
+
 
 /// What the suggestion bar is showing besides normal predictions.
 enum BarKind: Equatable { case normal, synonyms, swipe }
@@ -1267,8 +1287,30 @@ final class KeyboardModel: KeyGridDelegate, EmojiPanelDelegate {
     func setPanel(_ p: KBPanel) {
         if p != .assistant && ui.promptFocused { ui.promptFocused = false; ui.promptTarget = .ai }
         ui.panel = p
+        if p != .none { refreshSource() }
         controller?.layoutForState()
         refreshEnvironment()
+    }
+
+    /// Selection in the field, else the visible draft around the cursor, else a copied message.
+    func currentSource() -> (text: String, kind: TextSourceKind) {
+        if let sel = proxy?.selectedText?.trimmingCharacters(in: .whitespacesAndNewlines), !sel.isEmpty {
+            return (sel, .selected)
+        }
+        let draft = fieldText()
+        if !draft.isEmpty { return (draft, .draft) }
+        if controller?.hasFullAccess == true, UIPasteboard.general.hasStrings,
+           let c = UIPasteboard.general.string?.trimmingCharacters(in: .whitespacesAndNewlines), !c.isEmpty {
+            return (c, .copied)
+        }
+        return ("", .empty)
+    }
+
+    func refreshSource() {
+        let s = currentSource()
+        ui.sourceText = s.text
+        ui.sourceKind = s.kind
+        ui.summaryCanImprove = !fieldText().isEmpty
     }
 
     func toggleIssues() {
@@ -1295,18 +1337,12 @@ final class KeyboardModel: KeyGridDelegate, EmojiPanelDelegate {
     // MARK: AI
 
     func targetText(for action: WriteAction) -> String {
-        guard let p = proxy else { return "" }
-        if let sel = p.selectedText, !sel.isEmpty { return sel }
-        let all = (p.documentContextBeforeInput ?? "") + (p.documentContextAfterInput ?? "")
-        if action == .reply && all.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-           controller?.hasFullAccess == true, UIPasteboard.general.hasStrings {
-            return UIPasteboard.general.string ?? ""
-        }
-        return all
+        currentSource().text
     }
 
     func run(_ action: WriteAction) {
         gridFeedback()
+        refreshSource()
         if ui.panel != .assistant { ui.tab = WriteAction.toneSet.contains(action) ? .rewrite : .ai; setPanel(.assistant) }
         ui.lastAction = action
         lastTask = nil
@@ -1383,13 +1419,14 @@ final class KeyboardModel: KeyGridDelegate, EmojiPanelDelegate {
         ui.showTextPrefs.toggle()
     }
 
-    /// Text the tools work on: the selection, else everything in the field.
+    /// Text the tools work on: the selection, else the draft in the field, else a copied message.
     private func toolText() -> String {
-        targetText(for: .improve).trimmingCharacters(in: .whitespacesAndNewlines)
+        currentSource().text
     }
 
     func useTool(_ t: AITool) {
         gridFeedback()
+        refreshSource()
         ui.errorText = nil
         ui.synonymResults = []
         switch t {
@@ -1529,6 +1566,7 @@ final class KeyboardModel: KeyGridDelegate, EmojiPanelDelegate {
     }
 
     func runTask(_ task: AITask, tool: AITool?) {
+        refreshSource()
         if ui.panel != .assistant { ui.tab = .ai; setPanel(.assistant) }
         lastTask = task
         ui.lastAction = nil
@@ -1568,23 +1606,58 @@ final class KeyboardModel: KeyGridDelegate, EmojiPanelDelegate {
         setPanel(.none)
     }
 
+    func copyResult() {
+        copyOutput(ui.result ?? "", errorSlot: .assistant)
+    }
+
     func replaceWithResult() {
         gridFeedback()
-        guard let r = ui.result, let p = proxy else { return }
+        guard let r = ui.result else { return }
+        replaceField(with: r)
+        ui.result = nil
+        setPanel(.none)
+    }
+
+    /// Replace the selection, or the visible draft around the cursor, with `text`.
+    /// Keyboards only see a limited window of text, so a long field may not be fully replaced.
+    func replaceField(with text: String) {
+        guard let p = proxy else { return }
         if let sel = p.selectedText, !sel.isEmpty {
-            p.insertText(r)
+            p.insertText(text)
         } else {
             let before = p.documentContextBeforeInput ?? ""
             let after = p.documentContextAfterInput ?? ""
             let total = before.count + after.count
-            if !after.isEmpty { p.adjustTextPosition(byCharacterOffset: after.count) }
-            for _ in 0..<total { p.deleteBackward() }
-            p.insertText(r)
+            if total == 0 {
+                p.insertText(text)
+            } else {
+                if !after.isEmpty { p.adjustTextPosition(byCharacterOffset: after.count) }
+                for _ in 0..<total { p.deleteBackward() }
+                p.insertText(text)
+            }
         }
-        ui.result = nil
-        setPanel(.none)
+        updateAutoShift()
         syncContext()
         scheduleCheck()
+    }
+
+    enum CopySlot { case assistant, reply, summary }
+
+    func copyOutput(_ text: String, errorSlot: CopySlot) {
+        gridFeedback()
+        let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !t.isEmpty else { return }
+        guard controller?.hasFullAccess == true else {
+            let msg = "Turn on Allow Full Access to copy."
+            switch errorSlot {
+            case .assistant: ui.errorText = msg
+            case .reply: ui.replyToolError = msg
+            case .summary: ui.summaryError = msg
+            }
+            return
+        }
+        UIPasteboard.general.string = t
+        showToast("Copied")
     }
 
     func insertSmart(_ text: String) {
@@ -1640,16 +1713,17 @@ final class KeyboardModel: KeyGridDelegate, EmojiPanelDelegate {
             .trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    /// Keyboards can't read the chat: use the copied message(s) (Full Access), else the text in the field.
+    /// Same order as the Your text preview: selection, then the draft in the field, then a copied message.
     private func replySourceText() -> (text: String, from: String) {
-        if controller?.hasFullAccess == true, UIPasteboard.general.hasStrings,
-           let s = UIPasteboard.general.string?.trimmingCharacters(in: .whitespacesAndNewlines), !s.isEmpty {
-            return (s, "copied message")
+        let s = currentSource()
+        switch s.kind {
+        case .selected: return (s.text, "selected text")
+        case .draft: return (s.text, "text in this field")
+        case .copied: return (s.text, "copied message")
+        case .empty:
+            if let last = store.conversation.last(where: { $0.who == "them" }) { return (last.text, "conversation so far") }
+            return ("", "")
         }
-        let field = fieldText()
-        if !field.isEmpty { return (field, "text in this field") }
-        if let last = store.conversation.last(where: { $0.who == "them" }) { return (last.text, "conversation so far") }
-        return ("", "")
     }
 
     private var replyDebounce: DispatchWorkItem?
@@ -1686,6 +1760,7 @@ final class KeyboardModel: KeyGridDelegate, EmojiPanelDelegate {
     /// Build one reply that blends every green chip. The Regenerate button calls this immediately.
     func generateReplies() {
         replyDebounce?.cancel()
+        refreshSource()
         let src = replySourceText()
         ui.replySource = src.text
         ui.replyFrom = src.from
@@ -1793,16 +1868,21 @@ final class KeyboardModel: KeyGridDelegate, EmojiPanelDelegate {
 
     func insertCurrentReply() { insertReplyText(ui.replyText) }
 
-    func copyCurrentReply() {
+    func replaceCurrentReply() {
         gridFeedback()
-        let t = ui.replyText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !t.isEmpty else { return }
-        guard controller?.hasFullAccess == true else {
-            ui.replyToolError = "Turn on Allow Full Access to copy."
-            return
-        }
-        UIPasteboard.general.string = t
-        showToast("Copied")
+        guard !ui.replyText.isEmpty else { return }
+        replaceField(with: ui.replyText)
+        store.remember("me", ui.replyText)
+        ui.convoCount = store.conversation.count
+        setPanel(.none)
+    }
+
+    func copyCurrentReply() {
+        copyOutput(ui.replyText, errorSlot: .reply)
+    }
+
+    func retryReply() {
+        generateReplies()
     }
 
     private func insertReplyText(_ text: String) {
@@ -2112,43 +2192,58 @@ final class KeyboardModel: KeyGridDelegate, EmojiPanelDelegate {
         useTool(t)
     }
 
-    /// Sparkle button: summarize the copied / selected / field text; offer Improve my draft when there's a draft.
+    private var lastSummary: (WriteAction, String, String)?
+
+    /// Sparkle button: summarize the selected / typed text (or a copied message if the field is empty).
     func openSummary() {
         gridFeedback()
         if ui.panel == .summary { setPanel(.none); return }
         if ui.panel == .dictation { cancelDictation() }
-        let draft = fieldText()
-        ui.summaryCanImprove = !draft.isEmpty
         ui.summaryText = ""
         ui.summaryEngine = ""
         ui.summaryError = nil
         setPanel(.summary)
-        let sel = (proxy?.selectedText ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        var source = sel
-        var label = "selected text"
-        if source.isEmpty, controller?.hasFullAccess == true, UIPasteboard.general.hasStrings,
-           let c = UIPasteboard.general.string?.trimmingCharacters(in: .whitespacesAndNewlines), !c.isEmpty {
-            source = c
-            label = "copied message"
+        let s = currentSource()
+        ui.sourceText = s.text
+        ui.sourceKind = s.kind
+        ui.summaryCanImprove = !fieldText().isEmpty
+        let label: String
+        switch s.kind {
+        case .selected: label = "selected text"
+        case .draft: label = "your draft"
+        case .copied: label = "copied message"
+        case .empty: label = ""
         }
-        if source.isEmpty { source = draft; label = "draft" }
-        guard !source.isEmpty else {
+        guard !s.text.isEmpty else {
             ui.summaryError = ui.summaryCanImprove
-                ? "Copy a message or select text to summarize, or tap Improve my draft."
-                : "Copy a message, select text, or type a draft first."
+                ? "Type or select some text to summarize, or tap Improve my draft."
+                : "Type or select some text, or copy a message first."
             return
         }
-        runSummary(.summarize, text: source, note: label)
+        runSummary(.summarize, text: s.text, note: label)
     }
 
     func improveDraft() {
         gridFeedback()
         let d = fieldText()
         guard !d.isEmpty else { ui.summaryError = "Type a draft first."; return }
-        runSummary(.improve, text: d, note: "draft")
+        ui.sourceText = d
+        ui.sourceKind = .draft
+        runSummary(.improve, text: d, note: "your draft")
+    }
+
+    func retrySummary() {
+        if let last = lastSummary {
+            runSummary(last.0, text: last.1, note: last.2)
+        } else {
+            let s = currentSource()
+            guard !s.text.isEmpty else { return }
+            runSummary(.summarize, text: s.text, note: s.kind == .draft ? "your draft" : s.kind.title.lowercased())
+        }
     }
 
     private func runSummary(_ action: WriteAction, text: String, note: String) {
+        lastSummary = (action, text, note)
         ui.summaryBusy = true
         ui.summaryError = nil
         let state = ui
@@ -2158,7 +2253,7 @@ final class KeyboardModel: KeyGridDelegate, EmojiPanelDelegate {
                 let out = try await AIService.run(action, text: text, allowNetwork: allow)
                 await MainActor.run {
                     state.summaryText = out.text
-                    state.summaryEngine = out.engine + (note.isEmpty ? "" : " · from the \(note)")
+                    state.summaryEngine = out.engine + (note.isEmpty ? "" : " · from \(note)")
                     state.summaryBusy = false
                 }
             } catch {
@@ -2175,14 +2270,14 @@ final class KeyboardModel: KeyGridDelegate, EmojiPanelDelegate {
         setPanel(.none)
     }
 
-    func copySummary() {
+    func replaceSummary() {
         gridFeedback()
         guard !ui.summaryText.isEmpty else { return }
-        guard controller?.hasFullAccess == true else {
-            ui.summaryError = "Turn on Allow Full Access to copy."
-            return
-        }
-        UIPasteboard.general.string = ui.summaryText
-        showToast("Copied")
+        replaceField(with: ui.summaryText)
+        setPanel(.none)
+    }
+
+    func copySummary() {
+        copyOutput(ui.summaryText, errorSlot: .summary)
     }
 }
