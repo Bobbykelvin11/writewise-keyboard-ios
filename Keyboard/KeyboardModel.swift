@@ -1,7 +1,8 @@
 import UIKit
 import SwiftUI
 
-enum KBPanel: Equatable { case none, issues, assistant, dictation, reply }
+enum KBPanel: Equatable { case none, issues, assistant, dictation, reply, settings }
+enum PromptTarget: Equatable { case ai, reply }
 
 struct ReplyCard: Identifiable, Equatable {
     let id: String
@@ -38,6 +39,18 @@ final class UIState: ObservableObject {
     @Published var replySource = ""
     @Published var replyFrom = ""
     @Published var replyError: String?
+    @Published var replyStyles: [String] = ReplyCore.defaultSelection
+    @Published var replyInstruction = ""
+    @Published var convoCount = 0
+    @Published var promptTarget: PromptTarget = .ai
+    @Published var emojiOpen = false
+    // in-keyboard settings (a free Apple ID can't share settings with the app)
+    @Published var keySize: KeySize = .large
+    @Published var upperLabels = true
+    @Published var boldKeys = true
+    @Published var emojiSuggestions = true
+    @Published var autocorrectOn = true
+    @Published var theme: AppTheme = .light
 }
 
 final class DictationState: ObservableObject {
@@ -73,7 +86,7 @@ final class Generation {
     func isCurrent(_ v: Int) -> Bool { lock.lock(); defer { lock.unlock() }; return v == value }
 }
 
-final class KeyboardModel: KeyGridDelegate {
+final class KeyboardModel: KeyGridDelegate, EmojiPanelDelegate {
     weak var controller: KeyboardViewController?
     weak var grid: KeyGridView?
     let ui = UIState()
@@ -100,6 +113,9 @@ final class KeyboardModel: KeyGridDelegate {
     private var sHaptics = true, sSound = false, sAutocorrect = true, sAutoCap = true, sDoubleSpace = true, sLive = true, sTone = true
     private var sTheme: AppTheme = .light
     private var sBold = true
+    private var sUpper = true
+    private var sEmojiPred = true
+    private var sKeySize: KeySize = .large
     /// Correction computed off the main thread for the word being typed (nil fix = leave it).
     private var cachedCorrection: (word: String, fix: String?)?
 
@@ -117,7 +133,12 @@ final class KeyboardModel: KeyGridDelegate {
         sTone = store.showTone
         sTheme = store.theme
         sBold = store.boldKeys
-        grid?.boldKeys = sBold
+        sUpper = store.uppercaseLabels
+        sEmojiPred = store.emojiPredictions
+        sKeySize = store.keySize
+        applyLook()
+        ui.replyStyles = store.replyStyleIDs
+        ui.convoCount = store.conversation.count
         haptic.prepare()
         bgQueue.async { Lexicon.shared.ensureLoaded() }
         if let c = controller { store.recordKeyboardStatus(fullAccess: c.hasFullAccess) }
@@ -154,6 +175,68 @@ final class KeyboardModel: KeyGridDelegate {
         if let a = c.textDocumentProxy.autocapitalizationType { fieldAutocapOff = a == UITextAutocapitalizationType.none } else { fieldAutocapOff = false }
         grid?.configure(showGlobe: c.needsInputModeSwitchKey, returnTitle: title, returnAccent: title != "return")
         updateAutoShift()
+    }
+
+    // MARK: Look + in-keyboard settings
+
+    /// Pushes key size / labels / boldness to the grid and the keyboard height.
+    func applyLook() {
+        grid?.boldKeys = sBold
+        grid?.configureLook(letterSize: sKeySize.letterSize, uppercaseLabels: sUpper)
+        controller?.setGridHeight(sKeySize.gridHeight)
+        ui.keySize = sKeySize
+        ui.upperLabels = sUpper
+        ui.boldKeys = sBold
+        ui.emojiSuggestions = sEmojiPred
+        ui.autocorrectOn = sAutocorrect
+        ui.theme = sTheme
+    }
+
+    func openSettings() {
+        gridFeedback()
+        if ui.panel == .dictation { cancelDictation() }
+        setPanel(ui.panel == .settings ? .none : .settings)
+    }
+
+    func setKeySize(_ k: KeySize) { store.keySize = k; sKeySize = k; applyLook() }
+    func setUpperLabels(_ on: Bool) { store.uppercaseLabels = on; sUpper = on; applyLook() }
+    func setBoldKeys(_ on: Bool) { store.boldKeys = on; sBold = on; applyLook() }
+    func setEmojiSuggestions(_ on: Bool) { store.emojiPredictions = on; sEmojiPred = on; applyLook(); scheduleCheck() }
+    func setAutocorrect(_ on: Bool) { store.autocorrect = on; sAutocorrect = on; cachedCorrection = nil; applyLook(); scheduleCheck() }
+    func setTheme(_ t: AppTheme) { store.theme = t; sTheme = t; applyLook(); refreshEnvironment() }
+
+    // MARK: Emoji panel
+
+    func gridEmoji() {
+        if ui.panel != .none && ui.panel != .settings { setPanel(.none) }
+        ui.emojiOpen = true
+        controller?.showEmoji(true)
+    }
+
+    func emojiInsert(_ e: String) {
+        store.useEmoji(e)
+        if ui.promptFocused { ui.prompt += e; return }
+        guard proxy != nil else { return }
+        lastAutocorrect = nil
+        cachedCorrection = nil
+        ins(e)
+        if shift == .on { setShift(.off) }
+        scheduleCheck()
+    }
+
+    func emojiDelete() { gridDelete() }
+
+    func emojiClose() {
+        ui.emojiOpen = false
+        controller?.showEmoji(false)
+        updateAutoShift()
+    }
+
+    func emojiFeedback() { gridFeedback() }
+
+    static func isEmoji(_ s: String) -> Bool {
+        guard let f = s.unicodeScalars.first else { return false }
+        return !f.isASCII && f.properties.isEmoji && !s.contains(where: { $0.isLetter })
     }
 
     // MARK: Feedback
@@ -234,7 +317,7 @@ final class KeyboardModel: KeyGridDelegate {
             // like iOS: 123/#+= go back to letters after space or sentence punctuation
             if s == " " || s == "'" || s == "!" || s == "?" || s == "\"" || ((s == "." || s == ",") && !prevIsDigit) { setPage(.letters) }
         }
-        if isBoundary { updateAutoShift() }
+        if isBoundary { updateAutoShift() } else { precomputeCorrection() }
         if let w = lateWord { autocorrectLate(word: w, boundary: s) }
         scheduleCheck()
     }
@@ -247,6 +330,7 @@ final class KeyboardModel: KeyGridDelegate {
         }
         del(1)
         ins(s)
+        precomputeCorrection()
         scheduleCheck()
     }
 
@@ -313,8 +397,36 @@ final class KeyboardModel: KeyGridDelegate {
         return word
     }
 
-    /// The space is already typed; if the correction arrives within 150 ms (and nothing else was
-    /// typed) swap "word␣" for "fix␣", otherwise leave it.
+    /// Works out the correction for the word being typed right after each key (off the main
+    /// thread), so it's ready the instant space/punctuation is pressed, and shows it in the bar.
+    private func precomputeCorrection() {
+        guard sAutocorrect, fieldAutocorrectOK, !ui.promptFocused else { return }
+        let before = ctx
+        let word = GrammarEngine.trailingWord(before)
+        guard !word.isEmpty else { return }
+        let rejected = rejectedCorrections
+        let engine = fixEngine
+        fixQueue.async { [weak self] in
+            let c = KeyboardModel.pendingCorrection(engine: engine, before: before, rejected: rejected)
+            let fix: String? = (c?.word == word) ? c?.fix : nil
+            DispatchQueue.main.async {
+                guard let self = self, GrammarEngine.trailingWord(self.ctx) == word else { return }
+                self.cachedCorrection = (word, fix)
+                if let f = fix {
+                    // live mid-word suggestion: the fix sits highlighted in the middle slot
+                    let third = self.ui.predictions.count > 2 && self.ui.correctionIndex == nil ? self.ui.predictions[2] : ""
+                    let preds = ["“\(word)”", f, third == f ? "" : third]
+                    if self.ui.predictions != preds { self.ui.predictions = preds }
+                    if self.ui.correctionIndex != 1 { self.ui.correctionIndex = 1 }
+                } else if self.ui.correctionIndex != nil {
+                    self.ui.correctionIndex = nil
+                }
+            }
+        }
+    }
+
+    /// The space is already typed; if the correction arrives within 600 ms swap "word␣" for
+    /// "fix␣", re-typing anything typed after it (fast typists never lose a correction).
     private func autocorrectLate(word: String, boundary: String) {
         let started = CACurrentMediaTime()
         let expected = ctx
@@ -324,10 +436,12 @@ final class KeyboardModel: KeyGridDelegate {
         fixQueue.async { [weak self] in
             guard let c = KeyboardModel.pendingCorrection(engine: engine, before: before, rejected: rejected), c.word == word else { return }
             DispatchQueue.main.async {
-                guard let self = self, CACurrentMediaTime() - started <= 0.15, self.ctx == expected else { return }
-                self.del(boundary.count + c.word.count)
-                self.ins(c.fix + boundary)
-                self.lastAutocorrect = (c.word, c.fix)
+                guard let self = self, CACurrentMediaTime() - started <= 0.6, self.ctx.hasPrefix(expected) else { return }
+                let tail = String(self.ctx.dropFirst(expected.count))
+                guard tail.count <= 16, !tail.contains("\n") else { return }
+                self.del(tail.count + boundary.count + c.word.count)
+                self.ins(c.fix + boundary + tail)
+                self.lastAutocorrect = tail.isEmpty ? (c.word, c.fix) : nil
             }
         }
     }
@@ -350,6 +464,7 @@ final class KeyboardModel: KeyGridDelegate {
         lastAutocorrect = nil
         del(1)
         updateAutoShift()
+        precomputeCorrection()
         scheduleCheck()
     }
 
@@ -378,12 +493,7 @@ final class KeyboardModel: KeyGridDelegate {
     }
 
     func gridReturn() {
-        if ui.promptFocused {
-            let p = ui.prompt.trimmingCharacters(in: .whitespacesAndNewlines)
-            setPromptFocused(false)
-            if !p.isEmpty { run(.compose) }
-            return
-        }
+        if ui.promptFocused { submitPrompt(); return }
         gridInsert("\n")
     }
 
@@ -452,6 +562,7 @@ final class KeyboardModel: KeyGridDelegate {
         ctx = before                      // typing paused: re-anchor the cached context to the host
         let live = sLive, toneOn = sTone
         let correct = sAutocorrect && fieldAutocorrectOK
+        let emojiOn = sEmojiPred
         let rejected = rejectedCorrections
         let engine = bgEngine
         let g = gen
@@ -470,6 +581,15 @@ final class KeyboardModel: KeyGridDelegate {
             } else {
                 // without a correction, don't offer one in the bar either
                 preds = preds.filter { !$0.isEmpty }
+                // emoji for the word just typed (love -> ❤️, haha -> 😂) in the last slot
+                if emojiOn {
+                    let lastWord = before.hasSuffix(" ") ? GrammarEngine.trailingWord(String(before.dropLast())) : partialWord
+                    if let e = SpellCore.emojiFor[lastWord.lowercased()] {
+                        preds = Array(preds.filter { $0 != e }.prefix(2))
+                        while preds.count < 2 { preds.append("") }
+                        preds.append(e)
+                    }
+                }
             }
             while preds.count < 3 { preds.append("") }      // always 3 iOS-style slots
             if preds.count > 3 { preds = Array(preds.prefix(3)) }
@@ -545,11 +665,23 @@ final class KeyboardModel: KeyGridDelegate {
         var literal = false
         if w.hasPrefix("“") && w.hasSuffix("”") { w = String(w.dropFirst().dropLast()); literal = true }
         if ui.promptFocused {
+            if KeyboardModel.isEmoji(w) { ui.prompt += (ui.prompt.hasSuffix(" ") || ui.prompt.isEmpty ? "" : " ") + w + " "; return }
             let partial = GrammarEngine.trailingWord(ui.prompt)
             ui.prompt = String(ui.prompt.dropLast(partial.count)) + w + " "
             return
         }
         guard let p = proxy else { return }
+        if KeyboardModel.isEmoji(w) {
+            // "love" + ❤️ -> "love ❤️ "
+            let before = p.documentContextBeforeInput ?? ""
+            let lead = (before.isEmpty || before.hasSuffix(" ") || before.hasSuffix("\n")) ? "" : " "
+            p.insertText(lead + w + " ")
+            store.useEmoji(w)
+            lastAutocorrect = nil
+            syncContext()
+            scheduleCheck()
+            return
+        }
         let partial = GrammarEngine.trailingWord(p.documentContextBeforeInput ?? "")
         for _ in 0..<partial.count { p.deleteBackward() }
         let isPunct = w.count == 1 && (w.first?.isPunctuation ?? false)
@@ -564,14 +696,40 @@ final class KeyboardModel: KeyGridDelegate {
 
     // MARK: Panels
 
+    /// Return / send in the prompt bar: AI Write, or the AI Reply instruction.
+    func submitPrompt() {
+        let p = ui.prompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        if ui.promptTarget == .reply {
+            ui.replyInstruction = p
+            ui.prompt = ""
+            setPromptFocused(false)
+            generateReplies()
+            return
+        }
+        setPromptFocused(false)
+        if !p.isEmpty { run(.compose) }
+    }
+
+    func editReplyInstruction() {
+        gridFeedback()
+        ui.promptTarget = .reply
+        ui.prompt = ui.replyInstruction
+        setPromptFocused(true)
+    }
+
     func setPromptFocused(_ on: Bool) {
+        if !on && ui.promptTarget == .reply {
+            ui.promptTarget = .ai
+            ui.prompt = ""
+        }
+        if on && ui.emojiOpen { emojiClose() }
         ui.promptFocused = on
         controller?.layoutForState()
         refreshEnvironment()
     }
 
     func setPanel(_ p: KBPanel) {
-        if p != .assistant && ui.promptFocused { ui.promptFocused = false }
+        if p != .assistant && ui.promptFocused { ui.promptFocused = false; ui.promptTarget = .ai }
         ui.panel = p
         controller?.layoutForState()
         refreshEnvironment()
@@ -693,7 +851,7 @@ final class KeyboardModel: KeyGridDelegate {
         scheduleCheck()
     }
 
-    // MARK: AI Reply (3 options for the message you're answering)
+    // MARK: AI Reply (your chosen styles, written as you, remembering the conversation)
 
     private let replyGen = Generation()
 
@@ -701,19 +859,25 @@ final class KeyboardModel: KeyGridDelegate {
         gridFeedback()
         if ui.panel == .reply { setPanel(.none); return }
         if ui.panel == .dictation { cancelDictation() }
+        if ui.emojiOpen { emojiClose() }
         setPanel(.reply)
         generateReplies()
     }
 
-    /// Keyboards can't read the chat: use the copied message (Full Access), else the text in the field.
+    private func fieldText() -> String {
+        ((proxy?.documentContextBeforeInput ?? "") + (proxy?.documentContextAfterInput ?? ""))
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// Keyboards can't read the chat: use the copied message(s) (Full Access), else the text in the field.
     private func replySourceText() -> (text: String, from: String) {
         if controller?.hasFullAccess == true, UIPasteboard.general.hasStrings,
            let s = UIPasteboard.general.string?.trimmingCharacters(in: .whitespacesAndNewlines), !s.isEmpty {
             return (s, "copied message")
         }
-        let field = ((proxy?.documentContextBeforeInput ?? "") + (proxy?.documentContextAfterInput ?? ""))
-            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let field = fieldText()
         if !field.isEmpty { return (field, "text in this field") }
+        if let last = store.conversation.last(where: { $0.who == "them" }) { return (last.text, "conversation so far") }
         return ("", "")
     }
 
@@ -721,6 +885,7 @@ final class KeyboardModel: KeyGridDelegate {
         let src = replySourceText()
         ui.replySource = src.text
         ui.replyFrom = src.from
+        ui.replyStyles = store.replyStyleIDs
         guard !src.text.isEmpty else {
             ui.replies = []
             ui.replyBusy = false
@@ -729,17 +894,30 @@ final class KeyboardModel: KeyGridDelegate {
                 : "Turn on Allow Full Access so WriteWise can read the message you copy, or type the message here."
             return
         }
+        // look-back: everything copied is remembered as "them", so the next reply knows the story
+        let draft: String
+        if src.from == "copied message" {
+            store.remember("them", src.text)
+            draft = fieldText()
+        } else {
+            draft = ""
+        }
+        let history = store.conversation
+        ui.convoCount = history.count
         ui.replyError = nil
         ui.replyBusy = true
         ui.replyEngine = ""
-        ui.replies = AIService.replyStyles.map { ReplyCard(id: $0.id, title: $0.title, icon: $0.icon, text: "") }
+        ui.replies = ui.replyStyles.compactMap { ReplyCore.style($0) }.map { ReplyCard(id: $0.id, title: $0.title, icon: $0.icon, text: "") }
         let g = replyGen.next()
         let gen = replyGen
         let state = ui
         let allow = controller?.hasFullAccess ?? false
-        let message = String(src.text.prefix(2000))
+        let styles = ui.replyStyles
+        let instruction = ui.replyInstruction
+        let message = String(src.text.suffix(2000))
         Task {
-            await AIService.generateReplies(to: message, allowNetwork: allow) { texts, engine in
+            await AIService.generateReplies(styles: styles, history: history, latest: message, draft: draft,
+                                            instruction: instruction, allowNetwork: allow) { texts, engine in
                 guard gen.isCurrent(g) else { return }
                 state.replies = state.replies.map { card in
                     var c = card
@@ -752,10 +930,32 @@ final class KeyboardModel: KeyGridDelegate {
         }
     }
 
+    func toggleReplyStyle(_ id: String) {
+        gridFeedback()
+        store.replyStyleIDs = ReplyCore.toggle(id, in: store.replyStyleIDs)
+        ui.replyStyles = store.replyStyleIDs
+        generateReplies()
+    }
+
+    func clearConversation() {
+        gridFeedback()
+        store.clearConversation()
+        ui.convoCount = 0
+        ui.replyInstruction = ""
+        showToast("Conversation memory cleared")
+    }
+
+    func clearReplyInstruction() {
+        ui.replyInstruction = ""
+        generateReplies()
+    }
+
     func insertReply(_ card: ReplyCard) {
         gridFeedback()
         guard !card.text.isEmpty else { return }
         insertSmart(card.text)
+        store.remember("me", card.text)
+        ui.convoCount = store.conversation.count
         setPanel(.none)
     }
 

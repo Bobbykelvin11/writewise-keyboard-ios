@@ -183,6 +183,10 @@ final class SettingsModel: ObservableObject {
     @Published var showTone: Bool { didSet { s.showTone = showTone } }
     @Published var theme: AppTheme { didSet { s.theme = theme } }
     @Published var boldKeys: Bool { didSet { s.boldKeys = boldKeys } }
+    @Published var keySize: KeySize { didSet { s.keySize = keySize } }
+    @Published var uppercaseLabels: Bool { didSet { s.uppercaseLabels = uppercaseLabels } }
+    @Published var emojiPredictions: Bool { didSet { s.emojiPredictions = emojiPredictions } }
+    @Published var replyStyles: [String] { didSet { s.replyStyleIDs = replyStyles } }
     @Published var provider: AIProvider { didSet { s.provider = provider } }
     @Published var baseURL: String { didSet { s.baseURL = baseURL } }
     @Published var apiKey: String { didSet { s.apiKey = apiKey } }
@@ -202,6 +206,10 @@ final class SettingsModel: ObservableObject {
         showTone = s.showTone
         theme = s.theme
         boldKeys = s.boldKeys
+        keySize = s.keySize
+        uppercaseLabels = s.uppercaseLabels
+        emojiPredictions = s.emojiPredictions
+        replyStyles = s.replyStyleIDs
         provider = s.provider
         baseURL = s.baseURL
         apiKey = s.apiKey
@@ -215,6 +223,8 @@ final class SettingsModel: ObservableObject {
         model = p.model
         if provider == .offline { provider = .auto }
     }
+
+    func toggleReplyStyle(_ id: String) { replyStyles = ReplyCore.toggle(id, in: replyStyles) }
 
     func addWord(_ w: String) { s.addWord(w); words = s.personalWords }
     func removeWords(at offsets: IndexSet) {
@@ -253,9 +263,30 @@ struct SettingsView: View {
                         ForEach(AppTheme.allCases) { Text($0.title).tag($0) }
                     }
                     .pickerStyle(.segmented)
+                    Picker("Key size", selection: $m.keySize) {
+                        ForEach(KeySize.allCases) { Text($0.title).tag($0) }
+                    }
+                    .pickerStyle(.segmented)
                     Toggle("Bold keys", isOn: $m.boldKeys)
-                    Text("Light is the default. System follows your phone's dark mode.")
+                    Toggle("Uppercase key labels", isOn: $m.uppercaseLabels)
+                    Toggle("Emoji suggestions (love → ❤️)", isOn: $m.emojiPredictions)
+                    Text("Light theme and Large keys are the default. If these don't reach the keyboard (free Apple ID sideloads can't share settings), hold the W badge on the keyboard to change them there.")
                         .font(.footnote).foregroundColor(.secondary)
+                }
+                Section {
+                    ForEach(ReplyCore.styles, id: \.id) { st in
+                        Button { m.toggleReplyStyle(st.id) } label: {
+                            HStack {
+                                Label(st.title, systemImage: st.icon).foregroundColor(.primary)
+                                Spacer()
+                                if m.replyStyles.contains(st.id) { Image(systemName: "checkmark").foregroundColor(Brand.accent) }
+                            }
+                        }
+                    }
+                } header: {
+                    Text("AI Reply styles (pick up to 4)")
+                } footer: {
+                    Text("Replies are written as you, match the length and energy of the message, and remember the conversation (kept only on this iPhone; clear it from the reply panel). You can also tap the styles right in the keyboard.")
                 }
                 Section("Typing") {
                     Toggle("Automatic autocorrect", isOn: $m.autocorrect)

@@ -8,8 +8,11 @@ final class KeyboardViewController: UIInputViewController {
     private var overlayHost: UIHostingController<OverlayView>!
     private var topHeight: NSLayoutConstraint!
     private var totalHeight: NSLayoutConstraint!
+    private var gridHeightC: NSLayoutConstraint!
+    private var emojiView: EmojiKeyboardView?
+    /// Key rows height: follows Settings > Key size (Large by default).
+    private(set) var gridHeight: CGFloat = KeySize.large.gridHeight
 
-    static let gridHeight: CGFloat = 224   // 4 × 55 pt rows (44 pt keys, 11 pt gaps) + 4 pt
     static let toolbarHeight: CGFloat = 40
     static let promptHeight: CGFloat = 46
 
@@ -41,7 +44,9 @@ final class KeyboardViewController: UIInputViewController {
         overlayHost.view.isHidden = true
 
         topHeight = topHost.view.heightAnchor.constraint(equalToConstant: Self.toolbarHeight)
-        totalHeight = view.heightAnchor.constraint(equalToConstant: Self.toolbarHeight + Self.gridHeight)
+        gridHeight = SharedStore.shared.keySize.gridHeight
+        totalHeight = view.heightAnchor.constraint(equalToConstant: Self.toolbarHeight + gridHeight)
+        gridHeightC = grid.heightAnchor.constraint(equalToConstant: gridHeight)
         totalHeight.priority = UILayoutPriority(999)
         NSLayoutConstraint.activate([
             topHost.view.topAnchor.constraint(equalTo: view.topAnchor),
@@ -51,7 +56,7 @@ final class KeyboardViewController: UIInputViewController {
             grid.topAnchor.constraint(equalTo: topHost.view.bottomAnchor),
             grid.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             grid.trailingAnchor.constraint(equalTo: view.trailingAnchor),
-            grid.heightAnchor.constraint(equalToConstant: Self.gridHeight),
+            gridHeightC,
             overlayHost.view.topAnchor.constraint(equalTo: grid.topAnchor),
             overlayHost.view.bottomAnchor.constraint(equalTo: grid.bottomAnchor),
             overlayHost.view.leadingAnchor.constraint(equalTo: view.leadingAnchor),
@@ -67,7 +72,7 @@ final class KeyboardViewController: UIInputViewController {
         let top = Self.toolbarHeight + (ui.promptFocused ? Self.promptHeight : 0)
         if topHeight.constant != top {
             topHeight.constant = top
-            totalHeight.constant = top + Self.gridHeight
+            totalHeight.constant = top + gridHeight
         }
         let showOverlay = ui.panel != .none && !ui.promptFocused
         guard let ov = overlayHost.view, ov.isHidden == showOverlay else { return }
@@ -84,6 +89,42 @@ final class KeyboardViewController: UIInputViewController {
                 ov.isHidden = true
                 ov.alpha = 1
             }
+        }
+    }
+
+    /// Normal 224 / Large 240 / Extra large 260 pt of keys (+ the 40 pt suggestion bar).
+    func setGridHeight(_ h: CGFloat) {
+        guard isViewLoaded, gridHeightC != nil, h != gridHeight else { return }
+        gridHeight = h
+        gridHeightC.constant = h
+        totalHeight.constant = topHeight.constant + h
+        grid.setNeedsLayout()
+    }
+
+    /// Emoji panel sits over the letter keys (same frame), under the AI panels.
+    func showEmoji(_ on: Bool) {
+        if on {
+            let v: EmojiKeyboardView
+            if let e = emojiView {
+                v = e
+            } else {
+                v = EmojiKeyboardView()
+                v.delegate = model
+                v.translatesAutoresizingMaskIntoConstraints = false
+                view.insertSubview(v, belowSubview: overlayHost.view)
+                NSLayoutConstraint.activate([
+                    v.topAnchor.constraint(equalTo: grid.topAnchor),
+                    v.bottomAnchor.constraint(equalTo: grid.bottomAnchor),
+                    v.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+                    v.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+                ])
+                emojiView = v
+                view.layoutIfNeeded()
+            }
+            v.reload(theme: KeyTheme(dark: model.ui.isDark))
+            v.isHidden = false
+        } else {
+            emojiView?.isHidden = true
         }
     }
 

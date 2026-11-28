@@ -46,8 +46,9 @@ struct ToolbarView: View {
 
     var body: some View {
         HStack(spacing: 4) {
-            Button(action: model.toggleIssues) { badge }
-                .buttonStyle(PressScale())
+            badge
+                .onTapGesture { model.toggleIssues() }
+                .onLongPressGesture(minimumDuration: 0.4, perform: { model.openSettings() })
 
             center
                 .frame(maxWidth: .infinity)
@@ -164,7 +165,7 @@ struct ToolIcon: View {
                 .font(.system(size: 16, weight: .bold))
                 .foregroundColor(active ? .white : Brand.accent)
                 .frame(width: 30, height: 30)
-                .background(Circle().fill(active ? Brand.accent : Color.clear))
+                .background(Circle().fill(active ? Brand.accent : pal.card).shadow(color: pal.cardShadow, radius: 0.5, y: 0.5))
                 .frame(width: 32, height: 34)
                 .contentShape(Rectangle())
         }
@@ -207,8 +208,8 @@ struct PromptBar: View {
     var body: some View {
         HStack(spacing: 6) {
             HStack(spacing: 4) {
-                Image(systemName: "sparkles").foregroundColor(Brand.accent)
-                Text(ui.prompt.isEmpty ? "Ask AI to write anything…" : ui.prompt)
+                Image(systemName: ui.promptTarget == .reply ? "arrowshape.turn.up.left.fill" : "sparkles").foregroundColor(Brand.accent)
+                Text(ui.prompt.isEmpty ? (ui.promptTarget == .reply ? "How should I reply? e.g. make it sweeter, ask her out" : "Ask AI to write anything…") : ui.prompt)
                     .foregroundColor(ui.prompt.isEmpty ? pal.subtle : pal.text)
                     .lineLimit(1).truncationMode(.head)
                 BlinkingCaret()
@@ -220,7 +221,7 @@ struct PromptBar: View {
             Button { model.setPromptFocused(false) } label: {
                 Text("Done").font(.system(size: 14, weight: .semibold)).foregroundColor(Brand.accent)
             }.buttonStyle(PressScale())
-            Button { model.run(.compose) } label: {
+            Button { model.submitPrompt() } label: {
                 Image(systemName: "arrow.up.circle.fill").font(.system(size: 28)).foregroundColor(Brand.accent)
             }.buttonStyle(PressScale())
         }
@@ -253,6 +254,7 @@ struct OverlayView: View {
             case .assistant: AssistantPanel(model: model, ui: ui, pal: pal)
             case .dictation: DictationOverlay(model: model, dict: dict, pal: pal)
             case .reply: ReplyPanel(model: model, ui: ui, pal: pal)
+            case .settings: KeyboardSettingsPanel(model: model, ui: ui, pal: pal)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -261,7 +263,7 @@ struct OverlayView: View {
     }
 }
 
-// MARK: AI Reply panel (3 options, tap to insert)
+// MARK: AI Reply panel (your chosen styles, tap to insert)
 
 struct ReplyPanel: View {
     let model: KeyboardModel
@@ -269,7 +271,7 @@ struct ReplyPanel: View {
     let pal: Palette
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
+        VStack(alignment: .leading, spacing: 5) {
             HStack(spacing: 6) {
                 Image(systemName: "arrowshape.turn.up.left.fill").font(.system(size: 13, weight: .bold)).foregroundColor(Brand.accent)
                 Text(ui.replySource.isEmpty ? "AI Reply" : "Replying to: “\(ui.replySource)”")
@@ -285,6 +287,46 @@ struct ReplyPanel: View {
                 Button(action: model.closePanel) {
                     Image(systemName: "xmark.circle.fill").font(.system(size: 20)).foregroundColor(pal.subtle)
                 }.buttonStyle(PressScale())
+            }
+            // style chips (pick up to 4) + instruction + memory
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 5) {
+                    Button(action: model.editReplyInstruction) {
+                        Label(ui.replyInstruction.isEmpty ? "Tell AI how…" : ui.replyInstruction, systemImage: "pencil")
+                            .lineLimit(1)
+                            .font(.system(size: 12, weight: .semibold))
+                            .padding(.horizontal, 9).padding(.vertical, 5)
+                            .background(Capsule().fill(ui.replyInstruction.isEmpty ? pal.card : Brand.accent.opacity(0.18)))
+                            .foregroundColor(ui.replyInstruction.isEmpty ? pal.text : Brand.accent)
+                    }.buttonStyle(PressScale())
+                    if !ui.replyInstruction.isEmpty {
+                        Button(action: model.clearReplyInstruction) {
+                            Image(systemName: "xmark").font(.system(size: 10, weight: .bold)).foregroundColor(pal.subtle)
+                                .padding(6).background(Circle().fill(pal.card))
+                        }.buttonStyle(PressScale())
+                    }
+                    ForEach(ReplyCore.styles, id: \.id) { s in
+                        let on = ui.replyStyles.contains(s.id)
+                        Button { model.toggleReplyStyle(s.id) } label: {
+                            HStack(spacing: 3) {
+                                Image(systemName: s.icon).font(.system(size: 10, weight: .bold))
+                                Text(s.title).font(.system(size: 12, weight: .semibold))
+                            }
+                            .padding(.horizontal, 9).padding(.vertical, 5)
+                            .background(Capsule().fill(on ? Brand.accent : pal.card))
+                            .foregroundColor(on ? .white : pal.text)
+                        }.buttonStyle(PressScale())
+                    }
+                    if ui.convoCount > 0 {
+                        Button(action: model.clearConversation) {
+                            Label("Clear chat (\(ui.convoCount))", systemImage: "trash")
+                                .font(.system(size: 12, weight: .semibold))
+                                .padding(.horizontal, 9).padding(.vertical, 5)
+                                .background(Capsule().fill(pal.card))
+                                .foregroundColor(pal.subtle)
+                        }.buttonStyle(PressScale())
+                    }
+                }
             }
             if let e = ui.replyError {
                 Spacer(minLength: 0)
@@ -302,10 +344,10 @@ struct ReplyPanel: View {
                                 HStack(alignment: .top, spacing: 8) {
                                     VStack(spacing: 2) {
                                         Image(systemName: card.icon).font(.system(size: 13, weight: .bold))
-                                        Text(card.title).font(.system(size: 9, weight: .bold))
+                                        Text(card.title).font(.system(size: 9, weight: .bold)).multilineTextAlignment(.center)
                                     }
                                     .foregroundColor(Brand.accent)
-                                    .frame(width: 66)
+                                    .frame(width: 62)
                                     if card.text.isEmpty {
                                         HStack(spacing: 6) {
                                             ProgressView().scaleEffect(0.7)
@@ -331,12 +373,69 @@ struct ReplyPanel: View {
                     }
                 }
                 if !ui.replyEngine.isEmpty {
-                    Text("\(ui.replyEngine) · from the \(ui.replyFrom) · tap a reply to insert")
+                    Text("\(ui.replyEngine) · \(ui.convoCount > 1 ? "remembers \(ui.convoCount) messages" : "from the \(ui.replyFrom)") · tap to insert")
                         .font(.system(size: 10)).foregroundColor(pal.subtle).lineLimit(1)
                 }
             }
         }
         .padding(8)
+    }
+}
+
+// MARK: Keyboard settings (inside the keyboard: a free Apple ID can't share the app's settings)
+
+struct KeyboardSettingsPanel: View {
+    let model: KeyboardModel
+    @ObservedObject var ui: UIState
+    let pal: Palette
+
+    var body: some View {
+        VStack(spacing: 8) {
+            HStack {
+                Text("Keyboard settings").font(.system(size: 15, weight: .bold)).foregroundColor(pal.text)
+                Spacer()
+                Button(action: model.closePanel) {
+                    Image(systemName: "xmark.circle.fill").font(.system(size: 22)).foregroundColor(pal.subtle)
+                }.buttonStyle(PressScale())
+            }
+            ScrollView(showsIndicators: false) {
+                VStack(spacing: 8) {
+                    row("Key size") {
+                        Picker("", selection: Binding(get: { ui.keySize }, set: { model.setKeySize($0) })) {
+                            ForEach(KeySize.allCases) { Text($0.title).tag($0) }
+                        }.pickerStyle(.segmented)
+                    }
+                    row("Theme") {
+                        Picker("", selection: Binding(get: { ui.theme }, set: { model.setTheme($0) })) {
+                            ForEach(AppTheme.allCases) { Text($0.title).tag($0) }
+                        }.pickerStyle(.segmented)
+                    }
+                    toggle("Autocorrect while typing", ui.autocorrectOn, model.setAutocorrect)
+                    toggle("Uppercase key labels", ui.upperLabels, model.setUpperLabels)
+                    toggle("Bold keys", ui.boldKeys, model.setBoldKeys)
+                    toggle("Emoji suggestions", ui.emojiSuggestions, model.setEmojiSuggestions)
+                }
+            }
+        }
+        .padding(8)
+    }
+
+    func row<C: View>(_ title: String, @ViewBuilder _ content: () -> C) -> some View {
+        HStack(spacing: 8) {
+            Text(title).font(.system(size: 13, weight: .semibold)).foregroundColor(pal.text).frame(width: 70, alignment: .leading)
+            content()
+        }
+        .padding(8)
+        .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(pal.card))
+    }
+
+    func toggle(_ title: String, _ on: Bool, _ set: @escaping (Bool) -> Void) -> some View {
+        Toggle(isOn: Binding(get: { on }, set: { set($0) })) {
+            Text(title).font(.system(size: 14, weight: .semibold)).foregroundColor(pal.text)
+        }
+        .tint(Brand.accent)
+        .padding(.horizontal, 10).padding(.vertical, 6)
+        .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(pal.card))
     }
 }
 
@@ -385,6 +484,9 @@ struct IssuesPanel: View {
                             .background(Capsule().fill(Brand.accent)).foregroundColor(.white)
                     }.buttonStyle(PressScale())
                 }
+                Button(action: model.openSettings) {
+                    Image(systemName: "gearshape.fill").font(.system(size: 19)).foregroundColor(pal.subtle)
+                }.buttonStyle(PressScale())
                 Button(action: model.closePanel) {
                     Image(systemName: "xmark.circle.fill").font(.system(size: 22)).foregroundColor(pal.subtle)
                 }.buttonStyle(PressScale())
