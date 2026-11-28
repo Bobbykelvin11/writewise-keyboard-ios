@@ -126,13 +126,15 @@ struct ToolbarView: View {
                         .transition(.asymmetric(insertion: .move(edge: .leading).combined(with: .opacity),
                                                 removal: .scale(scale: 0.8).combined(with: .opacity)))
                 }
-                let preds = (ui.issues.isEmpty || ui.panel != .none || ui.correctionIndex != nil) ? ui.predictions : Array(ui.predictions.prefix(2))
+                let shown = ui.prefs[.completionsBar] ? ui.predictions : []
+                let preds = (ui.issues.isEmpty || ui.panel != .none || ui.correctionIndex != nil) ? shown : Array(shown.prefix(2))
                 ForEach(Array(preds.enumerated()), id: \.offset) { idx, w in
-                    let isFix = ui.correctionIndex == idx
+                    let isFix = ui.correctionIndex == idx || ui.smartIndex == idx
                     if idx > 0 { Rectangle().fill(pal.subtle.opacity(0.25)).frame(width: 0.5, height: 20) }
                     Button { model.choosePrediction(w) } label: {
-                        Text(w).font(.system(size: 16, weight: isFix ? .semibold : .regular))
-                            .foregroundColor(isFix ? Brand.accent : pal.text).lineLimit(1)
+                        chipText(w, idx: idx, isFix: isFix)
+                            .font(.system(size: 16, weight: isFix ? .semibold : .regular))
+                            .lineLimit(1)
                             .padding(.horizontal, 6)
                             .frame(maxWidth: .infinity, minHeight: 32)
                             .background(
@@ -143,10 +145,24 @@ struct ToolbarView: View {
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(PressScale())
+                    // long-press a word: its synonyms
+                    .simultaneousGesture(LongPressGesture(minimumDuration: 0.45).onEnded { _ in model.showSynonyms(for: w) })
                 }
             }
             .animation(.spring(response: 0.3, dampingFraction: 0.85), value: ui.issues.first?.id)
         }
+    }
+
+    /// Inline completion: typed letters normal, the rest grey. Synonyms get a small "≈".
+    func chipText(_ w: String, idx: Int, isFix: Bool) -> Text {
+        if ui.prefs[.inlineCompletions], ui.completionIndex == idx, ui.completionTyped > 0, ui.completionTyped < w.count {
+            return Text(String(w.prefix(ui.completionTyped))).foregroundColor(pal.text)
+                + Text(String(w.dropFirst(ui.completionTyped))).foregroundColor(pal.subtle.opacity(0.75))
+        }
+        if ui.barKind == .synonyms, !w.isEmpty {
+            return Text("≈ ").foregroundColor(pal.subtle) + Text(w).foregroundColor(pal.text)
+        }
+        return Text(w).foregroundColor(isFix ? Brand.accent : pal.text)
     }
 }
 
@@ -416,14 +432,85 @@ struct KeyboardSettingsPanel: View {
                             ForEach(AppTheme.allCases) { Text($0.title).tag($0) }
                         }.pickerStyle(.segmented)
                     }
-                    toggle("Autocorrect while typing", ui.autocorrectOn, model.setAutocorrect)
-                    toggle("Uppercase key labels", ui.upperLabels, model.setUpperLabels)
                     toggle("Bold keys", ui.boldKeys, model.setBoldKeys)
-                    toggle("Emoji suggestions", ui.emojiSuggestions, model.setEmojiSuggestions)
+                    ForEach(Array(Pref.groups.enumerated()), id: \.offset) { _, group in
+                        VStack(spacing: 0) {
+                            ForEach(group, id: \.self) { r in prefRow(r) }
+                        }
+                        .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(pal.card))
+                    }
                 }
             }
         }
         .padding(8)
+        .overlay(subScreen)
+    }
+
+    @State private var screen = 0      // 0 = main list, 1 = Smart Formatting, 2 = Sound & Haptic Feedback
+
+    @ViewBuilder var subScreen: some View {
+        if screen != 0 {
+            VStack(spacing: 8) {
+                HStack {
+                    Button { screen = 0 } label: {
+                        HStack(spacing: 3) {
+                            Image(systemName: "chevron.left").font(.system(size: 15, weight: .semibold))
+                            Text(screen == 1 ? Pref.smartFormatting.title : Pref.feedbackTitle).font(.system(size: 15, weight: .bold))
+                        }.foregroundColor(pal.text)
+                    }.buttonStyle(PressScale())
+                    Spacer()
+                }
+                ScrollView(showsIndicators: false) {
+                    VStack(spacing: 0) {
+                        ForEach(screen == 1 ? Pref.smartScreen : Pref.feedbackScreen, id: \.self) { p in prefToggle(p) }
+                    }
+                    .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(pal.card))
+                }
+            }
+            .padding(8)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+            .background(pal.background)
+        }
+    }
+
+    @ViewBuilder func prefRow(_ r: Pref.Row) -> some View {
+        switch r {
+        case .toggle(let p): prefToggle(p)
+        case .smartFormatting: navRow(Pref.smartFormatting.title, Pref.smartFormatting.caption ?? "") { screen = 1 }
+        case .feedback: navRow(Pref.feedbackTitle, "") { screen = 2 }
+        }
+    }
+
+    func navRow(_ title: String, _ sub: String, _ open: @escaping () -> Void) -> some View {
+        Button(action: open) {
+            HStack {
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(title).font(.system(size: 14, weight: .semibold)).foregroundColor(pal.text)
+                    if !sub.isEmpty { Text(sub).font(.system(size: 11)).foregroundColor(pal.subtle) }
+                }
+                Spacer()
+                Image(systemName: "chevron.right").font(.system(size: 13, weight: .semibold)).foregroundColor(pal.subtle)
+            }
+            .padding(.horizontal, 10).padding(.vertical, 8)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(PressScale())
+    }
+
+    func prefToggle(_ p: Pref) -> some View {
+        let disabled = ui.prefs.isDisabled(p)
+        return VStack(alignment: .leading, spacing: 1) {
+            Toggle(isOn: Binding(get: { ui.prefs[p] }, set: { model.setPref(p, $0) })) {
+                Text(p.title).font(.system(size: 14, weight: .semibold)).foregroundColor(pal.text)
+            }
+            .tint(Brand.accent)
+            if let c = p.caption, p != .smartFormatting {
+                Text(c).font(.system(size: 11)).foregroundColor(pal.subtle).fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .padding(.horizontal, 10).padding(.vertical, 6)
+        .disabled(disabled)
+        .opacity(disabled ? 0.45 : 1)
     }
 
     func row<C: View>(_ title: String, @ViewBuilder _ content: () -> C) -> some View {

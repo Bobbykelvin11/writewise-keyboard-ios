@@ -193,8 +193,11 @@ final class SettingsModel: ObservableObject {
     @Published var model: String { didSet { s.model = model } }
     @Published var translateLanguage: String { didSet { s.translateLanguage = translateLanguage } }
     @Published var words: [String]
+    /// v1.8 keyboard toggles (same list as the in-keyboard settings)
+    @Published var prefs: PrefValues
 
     init() {
+        prefs = SharedStore.shared.prefs
         autocorrect = s.autocorrect
         autoCapitalize = s.autoCapitalize
         doubleSpacePeriod = s.doubleSpacePeriod
@@ -223,6 +226,12 @@ final class SettingsModel: ObservableObject {
         model = p.model
         if provider == .offline { provider = .auto }
     }
+
+    func binding(_ p: Pref) -> Binding<Bool> {
+        Binding(get: { self.prefs[p] }, set: { v in self.prefs[p] = v; self.s.setPref(p, v) })
+    }
+
+    func resetLearning() { Personalizer.shared.reset() }
 
     func toggleReplyStyle(_ id: String) { replyStyles = ReplyCore.toggle(id, in: replyStyles) }
 
@@ -268,8 +277,6 @@ struct SettingsView: View {
                     }
                     .pickerStyle(.segmented)
                     Toggle("Bold keys", isOn: $m.boldKeys)
-                    Toggle("Uppercase key labels", isOn: $m.uppercaseLabels)
-                    Toggle("Emoji suggestions (love → ❤️)", isOn: $m.emojiPredictions)
                     Text("The theme follows your iPhone (light or dark) unless you pick one; Large keys are the default. If these don't reach the keyboard (free Apple ID sideloads can't share settings), hold the W badge on the keyboard to change them there.")
                         .font(.footnote).foregroundColor(.secondary)
                 }
@@ -288,17 +295,24 @@ struct SettingsView: View {
                 } footer: {
                     Text("Replies are written as you, match the length and energy of the message, and remember the conversation (kept only on this iPhone; clear it from the reply panel). You can also tap the styles right in the keyboard.")
                 }
-                Section("Typing") {
-                    Toggle("Automatic autocorrect", isOn: $m.autocorrect)
-                    Toggle("Auto-capitalization", isOn: $m.autoCapitalize)
-                    Toggle("“.” shortcut (double-space)", isOn: $m.doubleSpacePeriod)
+                ForEach(Array(Pref.groups.enumerated()), id: \.offset) { gi, group in
+                    Section {
+                        ForEach(group, id: \.self) { r in prefRow(r) }
+                    } header: {
+                        if gi == 0 { Text("Keyboard") }
+                    } footer: {
+                        if gi == Pref.groups.count - 1 {
+                            Button("Reset what the keyboard has learned", role: .destructive) { m.resetLearning() }
+                                .font(.footnote)
+                        }
+                    }
+                }
+                Section("Writing help") {
                     Toggle("Live grammar & spelling checks", isOn: $m.liveChecks)
                     Toggle("Tone & rewrite suggestions", isOn: $m.toneSuggestions)
-                    Toggle("Haptic feedback", isOn: $m.haptics)
-                    Toggle("Key click sound", isOn: $m.sound)
                     Toggle("Tone detector (“Sounds: friendly”)", isOn: $m.showTone)
                     Toggle("Polish voice typing (punctuation & capitals only, never changes your words)", isOn: $m.polishDictation)
-                    Text("Voice typing, haptics, clipboard and your AI key need Allow Full Access. Key click sound follows iOS Settings > Sounds & Haptics > Keyboard Feedback.")
+                    Text("Voice typing, key clicks and your AI key need Allow Full Access. If a change here doesn't reach the keyboard (free Apple ID sideloads can't share settings), hold the W badge on the keyboard to change it there.")
                         .font(.footnote).foregroundColor(.secondary)
                 }
 
@@ -382,6 +396,25 @@ struct SettingsView: View {
         }
     }
 
+    @ViewBuilder func prefRow(_ r: Pref.Row) -> some View {
+        switch r {
+        case .toggle(let p): PrefToggleRow(pref: p, isOn: m.binding(p), disabled: m.prefs.isDisabled(p))
+        case .smartFormatting:
+            NavigationLink {
+                PrefScreen(title: Pref.smartFormatting.title, prefs: Pref.smartScreen, m: m)
+            } label: {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(Pref.smartFormatting.title)
+                    Text(Pref.smartFormatting.caption ?? "").font(.caption).foregroundColor(.secondary)
+                }
+            }
+        case .feedback:
+            NavigationLink(Pref.feedbackTitle) {
+                PrefScreen(title: Pref.feedbackTitle, prefs: Pref.feedbackScreen, m: m)
+            }
+        }
+    }
+
     func testConnection() {
         testResult = ""
         if m.apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !AIService.isLocalServer {
@@ -409,5 +442,49 @@ struct SettingsView: View {
                 testing = false
             }
         }
+    }
+}
+
+/// One keyboard toggle with its caption (greyed out when its parent setting makes it moot).
+struct PrefToggleRow: View {
+    let pref: Pref
+    let isOn: Binding<Bool>
+    let disabled: Bool
+
+    var body: some View {
+        Toggle(isOn: isOn) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(pref.title)
+                if let c = pref.caption, pref != .smartFormatting {
+                    Text(c).font(.caption).foregroundColor(.secondary)
+                }
+            }
+        }
+        .tint(Brand.accent)
+        .disabled(disabled)
+    }
+}
+
+/// Smart Formatting / Sound & Haptic Feedback screens.
+struct PrefScreen: View {
+    let title: String
+    let prefs: [Pref]
+    @ObservedObject var m: SettingsModel
+
+    var body: some View {
+        Form {
+            Section {
+                ForEach(prefs, id: \.self) { p in
+                    PrefToggleRow(pref: p, isOn: m.binding(p), disabled: m.prefs.isDisabled(p))
+                }
+            } footer: {
+                if prefs.contains(.useSystemFeedback) {
+                    Text("With Use System Settings on, key clicks follow iOS Settings > Sounds & Haptics > Keyboard Feedback (iOS plays them only when Keyboard Clicks are on) and haptics stay on. Turn it off to choose here. Sound needs Allow Full Access.")
+                } else {
+                    Text("Suggestions appear in the bar above the keys; tap one to use it.")
+                }
+            }
+        }
+        .navigationTitle(title)
     }
 }

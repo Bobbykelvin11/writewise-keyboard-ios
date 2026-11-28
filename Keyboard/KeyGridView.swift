@@ -23,6 +23,10 @@ protocol KeyGridDelegate: AnyObject {
     func gridEmoji()
     func gridMoveCursor(_ offset: Int)
     func gridFeedback()
+    /// Swipe typing: the finger left the first key on a glide (the touch-down letter is removed).
+    func gridSwipeBegan()
+    /// Swipe typing finished: the path and the letter-key centres (grid coordinates).
+    func gridSwipeEnded(_ path: [CGPoint], keys: [Character: CGPoint], keyWidth: CGFloat)
 }
 
 struct KeyTheme {
@@ -116,7 +120,7 @@ final class KeyGridView: UIView, UIInputViewAudioFeedback {
 
     private var keys: [KeyCapView] = []
     private var hitRects: [CGRect] = []
-    private var builtFor: (KBPage, Bool)?
+    private var builtFor: (KBPage, Bool, Bool)?
 
     // Popups
     private let bubble = UIView()
@@ -136,7 +140,19 @@ final class KeyGridView: UIView, UIInputViewAudioFeedback {
         var swipeDeleted = 0
         var longPressTimer: Timer?
         var accentShown = false
+        // swipe typing
+        var trail: [CGPoint] = []
+        var travel: CGFloat = 0
+        var swiping = false
     }
+
+    // MARK: Options (Settings)
+    var swipeTyping = true
+    var deleteSwipeByWord = true
+    var characterPreview = true
+    var showEmojiKey = true { didSet { if oldValue != showEmojiKey { builtFor = nil; setNeedsLayout() } } }
+    private let trailLayer = CAShapeLayer()
+    private var letterCentres: [Character: CGPoint] = [:]
     private var touchesInfo: [ObjectIdentifier: TouchInfo] = [:]
     private var repeatTimer: Timer?
     private var repeatCount = 0
@@ -155,6 +171,13 @@ final class KeyGridView: UIView, UIInputViewAudioFeedback {
         super.init(frame: frame)
         isMultipleTouchEnabled = true
         clipsToBounds = false
+        trailLayer.fillColor = nil
+        trailLayer.lineWidth = 6
+        trailLayer.lineCap = .round
+        trailLayer.lineJoin = .round
+        trailLayer.strokeColor = UIColor(red: 0.082, green: 0.769, blue: 0.494, alpha: 0.55).cgColor
+        trailLayer.zPosition = 50
+        layer.addSublayer(trailLayer)
         bubble.isUserInteractionEnabled = false
         bubble.layer.cornerRadius = 9
         bubble.layer.cornerCurve = .continuous
@@ -236,12 +259,15 @@ final class KeyGridView: UIView, UIInputViewAudioFeedback {
     }
 
     private func bottomRow() -> [KeyKind] {
-        showGlobe ? [.page, .emoji, .globe, .space, .ret] : [.page, .emoji, .space, .ret]
+        var row: [KeyKind] = [.page]
+        if showEmojiKey { row.append(.emoji) }
+        if showGlobe { row.append(.globe) }
+        return row + [.space, .ret]
     }
 
     override func layoutSubviews() {
         super.layoutSubviews()
-        if builtFor == nil || builtFor! != (page, showGlobe) || keys.isEmpty {
+        if builtFor == nil || builtFor! != (page, showGlobe, showEmojiKey) || keys.isEmpty {
             keys.forEach { $0.removeFromSuperview() }
             keys = rows().flatMap { $0 }.map { KeyCapView(kind: $0) }
             keys.forEach { addSubview($0) }
@@ -249,7 +275,7 @@ final class KeyGridView: UIView, UIInputViewAudioFeedback {
             bringSubviewToFront(bubble)
             if accentStrip.superview == nil { addSubview(accentStrip) }
             bringSubviewToFront(accentStrip)
-            builtFor = (page, showGlobe)
+            builtFor = (page, showGlobe, showEmojiKey)
             updateLabels()
         }
         layoutKeys()
@@ -278,8 +304,11 @@ final class KeyGridView: UIView, UIInputViewAudioFeedback {
                 widths = [side] + Array(repeating: mid, count: row.count - 2) + [side]
             default:
                 let pageW = unit * 1.25, emojiW = unit * 1.15, globeW = unit * 1.1, retW = unit * 2.2
-                let space = W - pageW - emojiW - retW - (showGlobe ? globeW : 0)
-                widths = showGlobe ? [pageW, emojiW, globeW, space, retW] : [pageW, emojiW, space, retW]
+                let space = W - pageW - (showEmojiKey ? emojiW : 0) - retW - (showGlobe ? globeW : 0)
+                widths = [pageW]
+                if showEmojiKey { widths.append(emojiW) }
+                if showGlobe { widths.append(globeW) }
+                widths += [space, retW]
             }
             let total = widths.reduce(0, +)
             var x = (W - total) / 2
@@ -314,6 +343,15 @@ final class KeyGridView: UIView, UIInputViewAudioFeedback {
                 idx += 1
             }
         }
+        refreshLetterCentres()
+    }
+
+    private func refreshLetterCentres() {
+        var c: [Character: CGPoint] = [:]
+        for k in keys {
+            if case .char(let s) = k.kind, s.count == 1, let ch = s.first, ch >= "a" && ch <= "z" { c[ch] = k.center }
+        }
+        letterCentres = c
     }
 
     private func keyIndex(at p: CGPoint) -> Int? {
@@ -450,6 +488,7 @@ final class KeyGridView: UIView, UIInputViewAudioFeedback {
     // MARK: Popups
 
     private func showBubble(for k: KeyCapView, text: String) {
+        guard characterPreview else { return }
         let f = k.frame
         let w = f.width + 20, top: CGFloat = 54, h = f.height + top
         var x = f.midX - w / 2
@@ -513,7 +552,7 @@ final class KeyGridView: UIView, UIInputViewAudioFeedback {
     /// held is released, so fast two-thumb typing never waits on the previous finger.
     private func releaseHeldLetters() {
         for (id, info) in touchesInfo {
-            guard case .char = info.key.kind, !info.accentShown else { continue }
+            guard case .char = info.key.kind, !info.accentShown, !info.swiping else { continue }
             info.longPressTimer?.invalidate()
             setPressed(info.key, false)
             touchesInfo.removeValue(forKey: id)
@@ -608,6 +647,30 @@ final class KeyGridView: UIView, UIInputViewAudioFeedback {
             let p = t.location(in: self)
             switch info.key.kind {
             case .char:
+                if swipeTyping, page == .letters, !info.accentShown {
+                    let last = info.trail.last ?? info.start
+                    info.travel += hypot(p.x - last.x, p.y - last.y)
+                    info.trail.append(p)
+                    if !info.swiping, info.travel > bounds.width / 10 * 1.5 {
+                        // a glide, not a tap: drop the touch-down letter and draw the trail
+                        info.swiping = true
+                        info.longPressTimer?.invalidate()
+                        info.longPressTimer = nil
+                        hideBubble()
+                        setPressed(info.key, false)
+                        delegate?.gridSwipeBegan()
+                        trailLayer.removeAllAnimations()
+                        trailLayer.opacity = 1
+                    }
+                    if info.swiping {
+                        let path = UIBezierPath()
+                        path.move(to: info.start)
+                        for q in info.trail { path.addLine(to: q) }
+                        trailLayer.path = path.cgPath
+                        touchesInfo[ObjectIdentifier(t)] = info
+                        continue
+                    }
+                }
                 if info.accentShown, !accentLabels.isEmpty {
                     let local = p.x - accentStrip.frame.minX - 4
                     let cellW = accentLabels[0].frame.width
@@ -642,7 +705,7 @@ final class KeyGridView: UIView, UIInputViewAudioFeedback {
                 }
             case .delete:
                 let dx = info.start.x - p.x
-                if dx > 28 {
+                if deleteSwipeByWord, dx > 28 {
                     stopRepeat()
                     let want = Int((dx - 28) / 34) + 1
                     while info.swipeDeleted < want {
@@ -672,6 +735,15 @@ final class KeyGridView: UIView, UIInputViewAudioFeedback {
             info.longPressTimer?.invalidate()
             let k = info.key
             switch k.kind {
+            case .char where info.swiping:
+                let pts = [info.start] + info.trail
+                let fade = CABasicAnimation(keyPath: "opacity")
+                fade.fromValue = 1
+                fade.toValue = 0
+                fade.duration = 0.25
+                trailLayer.opacity = 0
+                trailLayer.add(fade, forKey: "fade")
+                if commit { delegate?.gridSwipeEnded(pts, keys: letterCentres, keyWidth: bounds.width / 10) }
             case .char:
                 if info.accentShown {
                     if commit, accentIndex > 0, accentIndex < accentOptions.count {

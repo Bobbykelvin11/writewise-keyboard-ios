@@ -53,7 +53,18 @@ final class UIState: ObservableObject {
     @Published var emojiSuggestions = true
     @Published var autocorrectOn = true
     @Published var theme: AppTheme = .light
+    // v1.8 toggles + bar extras
+    @Published var prefs = PrefValues()
+    /// Slot showing the grey-tailed completion of the word being typed, and how many letters are typed.
+    @Published var completionIndex: Int?
+    @Published var completionTyped = 0
+    /// Slot holding a Smart Formatting result (math, units, phone, date).
+    @Published var smartIndex: Int?
+    @Published var barKind: BarKind = .normal
 }
+
+/// What the suggestion bar is showing besides normal predictions.
+enum BarKind: Equatable { case normal, synonyms, swipe }
 
 final class DictationState: ObservableObject {
     enum Phase: Equatable { case starting, listening, finishing, error(DictationError) }
@@ -100,6 +111,23 @@ final class KeyboardModel: KeyGridDelegate, EmojiPanelDelegate {
     private var lastSpaceTap: CFTimeInterval = 0
     private var lastAutocorrect: (original: String, corrected: String)?
     private var rejectedCorrections = Set<String>()   // words the user reverted this session
+    /// Personalized corrections: words autocorrect leaves alone (learned) and fixes you picked.
+    private var personalProtected = Set<String>()
+    private var learnedFixes: [String: String] = [:]
+    /// rejected ∪ learned, rebuilt only when either changes (never per key).
+    private var blocked = Set<String>()
+    private let personalQueue = DispatchQueue(label: "writewise.personal", qos: .utility)
+    private var prefs = PrefValues()
+    private var fbClick = false, fbHaptic = true
+    // suggestion-bar extras (synonyms, swipe alternatives, smart formatting)
+    private enum BarOverride { case synonyms(word: String, inDoc: Bool), swipe(word: String) }
+    private var barOverride: BarOverride?
+    private var pendingSmart: SmartSuggestion?
+    private var synonymWork: DispatchWorkItem?
+    private var suppressChooseUntil: CFTimeInterval = 0
+    private var swipeCap: ShiftState = .off
+    private let swipeQueue = DispatchQueue(label: "writewise.swipe", qos: .userInteractive)
+    private let swipeGen = Generation()
     private var contextSnapshot = ""
     private var dictation: KeyboardDictation?
     private var webCapture: WebAudioCapture?
@@ -119,23 +147,19 @@ final class KeyboardModel: KeyGridDelegate, EmojiPanelDelegate {
     // MARK: Lifecycle
 
     func willAppear() {
-        sHaptics = store.haptics
-        sSound = store.sound
-        sAutocorrect = store.autocorrect
-        sAutoCap = store.autoCapitalize
-        sDoubleSpace = store.doubleSpacePeriod
+        prefs = store.prefs
+        applyPrefs()
         sLive = store.liveChecks
         sTone = store.showTone
         sTheme = store.theme
         sBold = store.boldKeys
-        sUpper = store.uppercaseLabels
-        sEmojiPred = store.emojiPredictions
         sKeySize = store.keySize
         applyLook()
         ui.replyStyles = store.replyStyleIDs
         ui.convoCount = store.conversation.count
         haptic.prepare()
         store.reloadPersonalWords()                            // the app may have edited the list
+        loadPersonalization()
         warmUp()
         if let c = controller { store.recordKeyboardStatus(fullAccess: c.hasFullAccess) }
         syncContext()
@@ -156,6 +180,8 @@ final class KeyboardModel: KeyGridDelegate, EmojiPanelDelegate {
             _ = b.predictions(context: "thank ")
         }
         fixQueue.async { _ = f.autocorrection(for: "teh", sentenceStart: false) }
+        swipeQueue.async { _ = Lexicon.shared.swipeDecoder() }          // swipe typing ready before the first glide
+        DispatchQueue.global(qos: .utility).async { Thesaurus.shared.ensureLoaded() }
         liveQueue.async {
             Lexicon.shared.ensureLoaded()
             _ = Lexicon.shared.liveFix("recieve", sentenceStart: false)
@@ -218,10 +244,86 @@ final class KeyboardModel: KeyGridDelegate, EmojiPanelDelegate {
     }
 
     func setKeySize(_ k: KeySize) { store.keySize = k; sKeySize = k; applyLook() }
-    func setUpperLabels(_ on: Bool) { store.uppercaseLabels = on; sUpper = on; applyLook() }
+    func setUpperLabels(_ on: Bool) { setPref(.showLowercaseKeys, !on) }
     func setBoldKeys(_ on: Bool) { store.boldKeys = on; sBold = on; applyLook() }
-    func setEmojiSuggestions(_ on: Bool) { store.emojiPredictions = on; sEmojiPred = on; applyLook(); scheduleCheck() }
-    func setAutocorrect(_ on: Bool) { store.autocorrect = on; sAutocorrect = on; cachedCorrection = nil; applyLook(); scheduleCheck() }
+    func setEmojiSuggestions(_ on: Bool) { setPref(.suggestEmojis, on) }
+    func setAutocorrect(_ on: Bool) { setPref(.autocorrection, on) }
+
+    // MARK: v1.8 toggles
+
+    /// A toggle changed in the in-keyboard settings (saved for the app too).
+    func setPref(_ p: Pref, _ on: Bool) {
+        store.setPref(p, on)
+        prefs[p] = on
+        applyPrefs()
+        applyLook()
+        if p == .autocorrection { cachedCorrection = nil }
+        if p == .personalizedCorrections { loadPersonalization() }
+        scheduleCheck()
+    }
+
+    /// Pushes the toggles to the cached flags and the key grid (once per change, not per key).
+    private func applyPrefs() {
+        sAutocorrect = prefs[.autocorrection]
+        sAutoCap = prefs[.autoCapitalization]
+        sDoubleSpace = prefs[.periodShortcut]
+        sUpper = !prefs[.showLowercaseKeys]
+        sEmojiPred = prefs[.suggestEmojis]
+        let fb = prefs.feedback
+        fbClick = fb.click
+        fbHaptic = fb.haptic
+        sHaptics = fbHaptic
+        sSound = fbClick
+        grid?.swipeTyping = prefs[.swipeTyping]
+        grid?.deleteSwipeByWord = prefs[.deleteSwipeByWord]
+        grid?.characterPreview = prefs[.characterPreview]
+        grid?.showEmojiKey = prefs[.emojiKey]
+        if ui.prefs != prefs { ui.prefs = prefs }
+    }
+
+    // MARK: Personalized corrections (on this iPhone only)
+
+    private func loadPersonalization() {
+        guard prefs[.personalizedCorrections] else {
+            personalProtected = []
+            learnedFixes = [:]
+            refreshBlocked()
+            return
+        }
+        personalQueue.async { [weak self] in
+            Personalizer.shared.reload()
+            Lexicon.shared.ensureLoaded()
+            let prot = Personalizer.shared.read { $0.protectedWords(known: { Lexicon.shared.rank($0) != nil }) }
+            let fixes = Personalizer.shared.read { $0.learnedFixes }
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                self.personalProtected = prot
+                self.learnedFixes = fixes
+                self.refreshBlocked()
+            }
+        }
+    }
+
+    private func refreshBlocked() { blocked = rejectedCorrections.union(personalProtected) }
+
+    /// A correction was undone (or a literal word chosen): never correct it again this session,
+    /// and remember it for Personalized Corrections.
+    private func reject(_ word: String, learn: Bool = true) {
+        let w = word.lowercased()
+        rejectedCorrections.insert(w)
+        blocked.insert(w)
+        guard learn, prefs[.personalizedCorrections] else { return }
+        personalQueue.async { Personalizer.shared.update { $0.recordRejected(w) } }
+    }
+
+    private func learnTyped(_ word: String) {
+        guard prefs[.personalizedCorrections], word.count >= 2 else { return }
+        personalQueue.async { Personalizer.shared.update { $0.recordTyped(word) } }
+    }
+
+    func flushPersonalization() {
+        personalQueue.async { Personalizer.shared.flush() }
+    }
     func setTheme(_ t: AppTheme) { store.theme = t; sTheme = t; applyLook(); refreshEnvironment() }
 
     // MARK: Emoji panel
@@ -239,6 +341,7 @@ final class KeyboardModel: KeyGridDelegate, EmojiPanelDelegate {
         lastAutocorrect = nil
         cachedCorrection = nil
         ins(e)
+        clearBarOverride()
         resetLiveWord()
         if shift == .on { setShift(.off) }
         scheduleCheck()
@@ -262,11 +365,11 @@ final class KeyboardModel: KeyGridDelegate, EmojiPanelDelegate {
     // MARK: Feedback
 
     func gridFeedback() {
-        if sHaptics {
+        if fbHaptic {
             haptic.impactOccurred(intensity: 0.65)
             haptic.prepare()
         }
-        if sSound { UIDevice.current.playInputClick() }
+        if fbClick { UIDevice.current.playInputClick() }   // iOS plays it only if Keyboard Clicks are on
     }
 
     func showToast(_ t: String, seconds: Double = 2.5) {
@@ -372,7 +475,7 @@ final class KeyboardModel: KeyGridDelegate, EmojiPanelDelegate {
         guard sAutocorrect, fieldAutocorrectOK, !live.off, !ui.promptFocused, !live.raw.isEmpty else { return }
         let raw = live.raw, shown = live.shown
         let start = sAutoCap && !fieldAutocapOff && TextScan.isSentenceStart(ctx.dropLast(shown.count))
-        let rejected = rejectedCorrections
+        let rejected = blocked
         let g = liveGen
         let token = g.next()
         liveQueue.async { [weak self] in
@@ -400,7 +503,7 @@ final class KeyboardModel: KeyGridDelegate, EmojiPanelDelegate {
         guard let u = live.takeUndo(documentEndsWith: { doc.hasSuffix($0) }) else { return false }
         del(u.delete)
         ins(u.insert)
-        rejectedCorrections.insert(u.original.lowercased())
+        reject(u.original)
         cachedCorrection = nil
         liveGen.next()
         return true
@@ -440,10 +543,12 @@ final class KeyboardModel: KeyGridDelegate, EmojiPanelDelegate {
             // like iOS: 123/#+= go back to letters after space or sentence punctuation
             if s == " " || s == "'" || s == "!" || s == "?" || s == "\"" || ((s == "." || s == ",") && !prevIsDigit) { setPage(.letters) }
         }
+        clearBarOverride()
         if isBoundary {
             updateAutoShift()
             live.reset(to: "")
             liveGen.next()
+            if prefs[.personalizedCorrections] { learnTyped(TextScan.trailingWord(ctx.dropLast(s.count))) }
         } else {
             if s.count == 1, let c = s.first, c.isLetter { liveTyped(s) } else { resetLiveWord() }
             precomputeCorrection()
@@ -460,10 +565,156 @@ final class KeyboardModel: KeyGridDelegate, EmojiPanelDelegate {
         }
         del(1)
         ins(s)
+        clearBarOverride()
         resetLiveWord()
         if let c = s.first, s.count == 1, c.isASCII, c.isLetter { scheduleLive() }
         precomputeCorrection()
         scheduleCheck()
+    }
+
+    // MARK: Swipe typing
+
+    /// The glide started: take back the letter typed on touch-down (and remember its case).
+    func gridSwipeBegan() {
+        if ui.promptFocused {
+            if let l = ui.prompt.last { swipeCap = l.isUppercase ? .on : .off; ui.prompt.removeLast() }
+            return
+        }
+        guard proxy != nil else { return }
+        swipeCap = shift == .locked ? .locked : ((ctx.last?.isUppercase ?? false) ? .on : .off)
+        del(1)
+        resetLiveWord()
+        fixGen.next()
+        cachedCorrection = nil
+    }
+
+    /// The glide ended: decode it off the main thread, then type the best word (with a space before
+    /// it when needed) and offer the next best ones in the bar.
+    func gridSwipeEnded(_ path: [CGPoint], keys: [Character: CGPoint], keyWidth: CGFloat) {
+        let pts = path.map { SwipePoint(Double($0.x), Double($0.y)) }
+        var centres: [Character: SwipePoint] = [:]
+        for (k, v) in keys { centres[k] = SwipePoint(Double(v.x), Double(v.y)) }
+        let kw = Double(keyWidth)
+        let cap = swipeCap
+        let g = swipeGen
+        let token = g.next()
+        swipeQueue.async { [weak self] in
+            let words = Lexicon.shared.swipeDecoder()?.decode(pts, keys: centres, keyWidth: kw, limit: 4) ?? []
+            DispatchQueue.main.async {
+                guard let self = self, g.isCurrent(token), let best = words.first else { return }
+                let styled = words.map { (w: String) -> String in
+                    if cap == .locked { return w.uppercased() }
+                    if cap == .on || w == "i" || w.hasPrefix("i'") { return w.prefix(1).uppercased() + w.dropFirst() }
+                    return w
+                }
+                self.typeSwiped(styled.first ?? best, alternatives: Array(styled.dropFirst()))
+            }
+        }
+    }
+
+    private static let noSpaceAfter: Set<Character> = [" ", "\n", "(", "\"", "“", "-", "/", "@", "#"]
+
+    private func typeSwiped(_ word: String, alternatives: [String]) {
+        if ui.promptFocused {
+            let lead = (ui.prompt.isEmpty || ui.prompt.hasSuffix(" ")) ? "" : " "
+            ui.prompt += lead + word
+            if shift == .on { setShift(.off) }
+            return
+        }
+        guard proxy != nil else { return }
+        var lead = ""
+        if let l = ctx.last, !KeyboardModel.noSpaceAfter.contains(l) { lead = " " }
+        ins(lead + word)
+        lastAutocorrect = nil
+        if shift == .on { setShift(.off) }
+        live.reset(to: TextScan.trailingWord(ctx))
+        liveGen.next()
+        cachedCorrection = (word, nil)               // a swiped word is a real word: space never "fixes" it
+        guard prefs[.completionsBar], !alternatives.isEmpty else { scheduleCheck(); return }
+        var alts = Array(alternatives.prefix(3))
+        while alts.count < 3 { alts.append("") }
+        barOverride = .swipe(word: word)
+        pendingSmart = nil
+        ui.barKind = .swipe
+        ui.predictions = alts
+        ui.correctionIndex = nil
+        ui.completionIndex = nil
+        ui.smartIndex = nil
+    }
+
+    // MARK: Suggestion-bar extras
+
+    private func clearBarOverride() {
+        synonymWork?.cancel()
+        synonymWork = nil
+        guard barOverride != nil else { return }
+        barOverride = nil
+        ui.barKind = .normal
+    }
+
+    /// Long-press on a word in the bar: its synonyms replace the suggestions.
+    func showSynonyms(for chip: String) {
+        guard prefs[.synonyms], !ui.promptFocused else { return }
+        var w = chip
+        if w.hasPrefix("“") && w.hasSuffix("”") { w = String(w.dropFirst().dropLast()) }
+        guard w.count > 1, w.allSatisfy({ $0.isLetter || $0 == "'" }) else { return }
+        suppressChooseUntil = CACurrentMediaTime() + 2.5
+        // the word already in the text ("word␣") is replaced in place; a suggestion is typed instead
+        let inDoc = ctx.hasSuffix(w + " ") && TextScan.trailingWord(ctx).isEmpty
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let syns = Thesaurus.shared.synonyms(for: w, limit: 3)
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                if syns.isEmpty { self.showToast("No synonyms for “\(w)”", seconds: 1.5); return }
+                self.presentSynonyms(syns, for: w, inDoc: inDoc)
+            }
+        }
+    }
+
+    private func presentSynonyms(_ syns: [String], for word: String, inDoc: Bool) {
+        var s = Array(syns.prefix(3))
+        while s.count < 3 { s.append("") }
+        barOverride = .synonyms(word: word, inDoc: inDoc)
+        pendingSmart = nil
+        ui.barKind = .synonyms
+        ui.predictions = s
+        ui.correctionIndex = nil
+        ui.completionIndex = nil
+        ui.smartIndex = nil
+        gridFeedback()
+    }
+
+    /// A bar tap while it shows synonyms / swipe alternatives / a smart result. true = handled.
+    private func chooseOverride(_ w: String) -> Bool {
+        if let sm = pendingSmart, ui.smartIndex != nil, w == sm.display {
+            guard ctx.count >= sm.delete || sm.delete == 0 else { return false }
+            del(sm.delete)
+            ins(sm.insert)
+            pendingSmart = nil
+            lastAutocorrect = nil
+            resetLiveWord()
+            updateAutoShift()
+            scheduleCheck()
+            return true
+        }
+        guard let o = barOverride, !w.isEmpty else { return false }
+        switch o {
+        case .swipe(let word):
+            guard ctx.hasSuffix(word) else { return false }
+            del(word.count)
+            ins(w)
+        case .synonyms(let word, let inDoc):
+            guard inDoc else { return false }           // a suggestion's synonym: typed like a suggestion
+            guard ctx.hasSuffix(word + " ") else { return false }
+            del(word.count + 1)
+            ins(w + " ")
+        }
+        clearBarOverride()
+        lastAutocorrect = nil
+        resetLiveWord()
+        updateAutoShift()
+        scheduleCheck()
+        return true
     }
 
     func gridSpace() {
@@ -495,9 +746,12 @@ final class KeyboardModel: KeyGridDelegate, EmojiPanelDelegate {
     }
 
     /// Correction for the word right before the cursor, applying all the "never touch" rules.
-    static func pendingCorrection(engine: GrammarEngine, before: String, rejected: Set<String>, capStart: Bool = false) -> (word: String, fix: String)? {
+    static func pendingCorrection(engine: GrammarEngine, before: String, rejected: Set<String>, capStart: Bool = false,
+                                  learned: [String: String] = [:]) -> (word: String, fix: String)? {
         let word = GrammarEngine.trailingWord(before)
         guard !word.isEmpty, !rejected.contains(word.lowercased()) else { return nil }
+        // Personalized: a fix you picked yourself for this word (twice) wins
+        if let f = learned[word.lowercased()], f != word { return (word, SpellCore.matchCase(f, like: word)) }
         let token = GrammarEngine.trailingToken(before)
         if token != word {
             // "www.site.co", "me@mail", "#tag", "@name", "3pm" -> leave alone
@@ -522,7 +776,7 @@ final class KeyboardModel: KeyGridDelegate, EmojiPanelDelegate {
         guard !word.isEmpty else { lastAutocorrect = nil; return nil }
         if let cached = cachedCorrection, cached.word == word {
             cachedCorrection = nil
-            if let fix = cached.fix, !rejectedCorrections.contains(word.lowercased()) {
+            if let fix = cached.fix, !blocked.contains(word.lowercased()) {
                 del(word.count)
                 ins(fix)
                 lastAutocorrect = (word, fix)
@@ -543,14 +797,15 @@ final class KeyboardModel: KeyGridDelegate, EmojiPanelDelegate {
         let before = ctx
         let word = GrammarEngine.trailingWord(before)
         guard !word.isEmpty else { return }
-        let rejected = rejectedCorrections
+        let rejected = blocked
         let engine = fixEngine
         let cap = sAutoCap && !fieldAutocapOff
+        let learned = learnedFixes
         let g = fixGen
         let token = g.next()
         fixQueue.async { [weak self] in
             guard g.isCurrent(token) else { return }       // a newer key already asked: skip the stale work
-            let c = KeyboardModel.pendingCorrection(engine: engine, before: before, rejected: rejected, capStart: cap)
+            let c = KeyboardModel.pendingCorrection(engine: engine, before: before, rejected: rejected, capStart: cap, learned: learned)
             let fix: String? = (c?.word == word) ? c?.fix : nil
             DispatchQueue.main.async {
                 guard let self = self, GrammarEngine.trailingWord(self.ctx) == word else { return }
@@ -574,11 +829,12 @@ final class KeyboardModel: KeyGridDelegate, EmojiPanelDelegate {
         let started = CACurrentMediaTime()
         let expected = ctx
         let before = String(ctx.dropLast(boundary.count))
-        let rejected = rejectedCorrections
+        let rejected = blocked
         let engine = fixEngine
         let cap = sAutoCap && !fieldAutocapOff
+        let learned = learnedFixes
         fixQueue.async { [weak self] in
-            guard let c = KeyboardModel.pendingCorrection(engine: engine, before: before, rejected: rejected, capStart: cap), c.word == word else { return }
+            guard let c = KeyboardModel.pendingCorrection(engine: engine, before: before, rejected: rejected, capStart: cap, learned: learned), c.word == word else { return }
             DispatchQueue.main.async {
                 guard let self = self, CACurrentMediaTime() - started <= 0.6, self.ctx.hasPrefix(expected) else { return }
                 let tail = String(self.ctx.dropFirst(expected.count))
@@ -596,12 +852,14 @@ final class KeyboardModel: KeyGridDelegate, EmojiPanelDelegate {
             return
         }
         guard proxy != nil else { return }
-        if undoLiveFix() { scheduleCheck(); return }
-        if let ac = lastAutocorrect, let last = ctx.last,
+        clearBarOverride()
+        let undoOn = prefs[.undoAutocorrection]
+        if undoOn, undoLiveFix() { scheduleCheck(); return }
+        if undoOn, let ac = lastAutocorrect, let last = ctx.last,
            last == " " || last == "\n" || ".,!?;:".contains(last), ctx.dropLast().hasSuffix(ac.corrected) {
             del(ac.corrected.count + 1)
             ins(ac.original)
-            rejectedCorrections.insert(ac.original.lowercased())
+            reject(ac.original)
             lastAutocorrect = nil
             scheduleCheck()
             return
@@ -623,6 +881,7 @@ final class KeyboardModel: KeyGridDelegate, EmojiPanelDelegate {
             return
         }
         guard proxy != nil else { return }
+        clearBarOverride()
         lastAutocorrect = nil
         if ctx.isEmpty { proxy?.deleteBackward(); lastOwnEdit = CACurrentMediaTime(); return }
         var count = 0
@@ -646,7 +905,7 @@ final class KeyboardModel: KeyGridDelegate, EmojiPanelDelegate {
 
     func gridShift() {
         let now = CACurrentMediaTime()
-        if now - lastShiftTap < 0.32 {
+        if now - lastShiftTap < 0.32, prefs[.capsLock] {
             setShift(.locked)
         } else {
             setShift(shift == .off ? .on : .off)
@@ -704,17 +963,31 @@ final class KeyboardModel: KeyGridDelegate, EmojiPanelDelegate {
         let checkLive = sLive, toneOn = sTone
         let correct = sAutocorrect && fieldAutocorrectOK
         let emojiOn = sEmojiPred
-        let rejected = rejectedCorrections
+        let rejected = blocked
+        let learned = learnedFixes
         let engine = bgEngine
+        let pf = prefs
+        let smartOpts = SmartFormat.Options(math: pf.smart(.smartMath), units: pf.smart(.smartUnits),
+                                            phone: pf.smart(.smartPhone), dates: pf.smart(.smartDates))
+        let smartOn = pf[.smartFormatting]
+        let inlineOn = pf[.inlineCompletions]
+        let synDelayOn = pf[.synonyms] && pf[.synonymsAfterDelay]
+        let personalOn = pf[.personalizedCorrections]
         armResync()
         checks.submit(after: delay, compute: { () -> CheckResult in
             let before = String(full.suffix(800))
             let issues = checkLive ? engine.check(before, ignoreTrailingWord: true, endPunctuation: before.hasSuffix("\n")) : []
             var preds = engine.predictions(context: before)
             var corrIndex: Int?
+            var compIndex: Int?
+            var smartIndex: Int?
             let partialWord = GrammarEngine.trailingWord(before)
-            let found = correct ? KeyboardModel.pendingCorrection(engine: engine, before: before, rejected: rejected) : nil
-            if let c = found {
+            let found = correct ? KeyboardModel.pendingCorrection(engine: engine, before: before, rejected: rejected, learned: learned) : nil
+            let smart = (smartOn && found == nil) ? SmartFormat.suggest(before, options: smartOpts) : nil
+            if let sm = smart {
+                preds = [sm.display] + Array(preds.filter { !$0.isEmpty && !$0.hasPrefix("“") }.prefix(2))
+                smartIndex = 0
+            } else if let c = found {
                 let others = preds.filter { $0 != c.fix && !$0.hasPrefix("“") }
                 preds = ["“\(c.word)”", c.fix] + Array(others.prefix(1))
                 corrIndex = 1
@@ -731,25 +1004,52 @@ final class KeyboardModel: KeyGridDelegate, EmojiPanelDelegate {
                     }
                 }
             }
+            // Inline completion: the rest of the word being typed, shown grey in the first slot
+            if inlineOn, smart == nil, found == nil, partialWord.count >= 2 {
+                let lower = partialWord.lowercased()
+                var comp: String?
+                if personalOn, let p = Personalizer.shared.read({ $0.completion(for: lower) }) { comp = SpellCore.matchCase(p, like: partialWord) }
+                if comp == nil { comp = preds.first { $0.count > partialWord.count && $0.lowercased().hasPrefix(lower) && !$0.hasPrefix("“") } }
+                if comp == nil { comp = Lexicon.shared.completion(for: partialWord) }
+                if let c = comp {
+                    preds = [c] + preds.filter { $0 != c && !$0.isEmpty }
+                    compIndex = 0
+                }
+            }
             while preds.count < 3 { preds.append("") }      // always 3 iOS-style slots
             if preds.count > 3 { preds = Array(preds.prefix(3)) }
             let tone = toneOn ? ToneDetector.detect(before) : nil
+            // Synonyms after a pause on a finished word ("happy␣")
+            var lastWord = ""
+            var lastSyns: [String] = []
+            if synDelayOn, before.hasSuffix(" "), partialWord.isEmpty {
+                lastWord = GrammarEngine.trailingWord(String(before.dropLast()))
+                if lastWord.count > 2 { lastSyns = Thesaurus.shared.synonyms(for: lastWord, limit: 3) }
+            }
             return CheckResult(before: before, issues: issues, preds: preds, corrIndex: corrIndex,
-                               partialWord: partialWord, fix: found?.fix, correct: correct, tone: tone)
+                               partialWord: partialWord, fix: found?.fix, correct: correct, tone: tone,
+                               compIndex: compIndex, compTyped: partialWord.count, smart: smart, smartIndex: smartIndex,
+                               lastWord: lastWord, lastSyns: lastSyns)
         }, apply: { [weak self] r in
             guard let self = self else { return }
             self.contextSnapshot = r.before
             if self.ui.issues.map(\.id) != r.issues.map(\.id) {
                 withAnimation(.spring(response: 0.32, dampingFraction: 0.82)) { self.ui.issues = r.issues }
             }
-            if self.ui.predictions != r.preds { self.ui.predictions = r.preds }
-            if self.ui.correctionIndex != r.corrIndex { self.ui.correctionIndex = r.corrIndex }
             if r.correct && !r.partialWord.isEmpty {
                 self.cachedCorrection = (r.partialWord, r.fix)
             } else {
                 self.cachedCorrection = nil
             }
             if self.ui.tone != r.tone { self.ui.tone = r.tone }
+            guard self.barOverride == nil else { return }          // synonyms / swipe alternatives showing
+            self.pendingSmart = r.smart
+            if self.ui.predictions != r.preds { self.ui.predictions = r.preds }
+            if self.ui.correctionIndex != r.corrIndex { self.ui.correctionIndex = r.corrIndex }
+            if self.ui.completionIndex != r.compIndex { self.ui.completionIndex = r.compIndex }
+            if self.ui.completionTyped != r.compTyped { self.ui.completionTyped = r.compTyped }
+            if self.ui.smartIndex != r.smartIndex { self.ui.smartIndex = r.smartIndex }
+            if !r.lastSyns.isEmpty { self.scheduleDelayedSynonyms(r.lastSyns, for: r.lastWord, context: r.before) }
         })
     }
 
@@ -762,6 +1062,26 @@ final class KeyboardModel: KeyGridDelegate, EmojiPanelDelegate {
         let fix: String?
         let correct: Bool
         let tone: ToneResult?
+        let compIndex: Int?
+        let compTyped: Int
+        let smart: SmartSuggestion?
+        let smartIndex: Int?
+        let lastWord: String
+        let lastSyns: [String]
+    }
+
+    /// Show Synonyms After Delay: if nothing is typed for a second after a finished word, the bar
+    /// shows its synonyms (any key brings the normal suggestions back).
+    private func scheduleDelayedSynonyms(_ syns: [String], for word: String, context: String) {
+        synonymWork?.cancel()
+        let stamp = lastOwnEdit
+        let w = DispatchWorkItem { [weak self] in
+            guard let self = self, self.lastOwnEdit == stamp, self.barOverride == nil, !self.ui.promptFocused,
+                  self.ctx.hasSuffix(word + " ") else { return }
+            self.presentSynonyms(syns, for: word, inDoc: true)
+        }
+        synonymWork = w
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0, execute: w)
     }
 
     // MARK: Suggestions
@@ -815,8 +1135,19 @@ final class KeyboardModel: KeyGridDelegate, EmojiPanelDelegate {
     }
 
     func choosePrediction(_ raw: String) {
+        // the finger lifting after the long-press that opened synonyms must not also insert the word
+        if CACurrentMediaTime() < suppressChooseUntil { suppressChooseUntil = 0; return }
         gridFeedback()
         guard !raw.isEmpty else { return }
+        if !ui.promptFocused, chooseOverride(raw) { return }
+        clearBarOverride()
+        // Personalized: remember the fix you picked for the word you typed
+        if prefs[.personalizedCorrections], let ci = ui.correctionIndex, ci < ui.predictions.count, ui.predictions[ci] == raw {
+            let typed = TextScan.trailingWord(ctx)
+            if !typed.isEmpty, typed != raw {
+                personalQueue.async { Personalizer.shared.update { $0.recordAccepted(typed, fix: raw) } }
+            }
+        }
         var w = raw
         var literal = false
         if w.hasPrefix("“") && w.hasSuffix("”") { w = String(w.dropFirst().dropLast()); literal = true }
@@ -843,7 +1174,7 @@ final class KeyboardModel: KeyGridDelegate, EmojiPanelDelegate {
         let isPunct = w.count == 1 && (w.first?.isPunctuation ?? false)
         if isPunct, (p.documentContextBeforeInput ?? "").hasSuffix(" ") { p.deleteBackward() }
         p.insertText(w + " ")
-        if literal { store.addWord(w); rejectedCorrections.insert(w.lowercased()) }
+        if literal { store.addWord(w); reject(w, learn: false) }
         lastAutocorrect = nil
         updateAutoShift()
         syncContext()
@@ -1118,6 +1449,7 @@ final class KeyboardModel: KeyGridDelegate, EmojiPanelDelegate {
     // MARK: Typing latency (measured in the key grid, shown in the app's diagnostics)
 
     func saveLatencyStats() {
+        flushPersonalization()
         guard let g = grid, g.keyCount > 0 else { return }
         store.keyLatency = String(format: "%.2f ms avg · %.2f ms max over %d keys", g.avgKeyMs, g.maxKeyMs, g.keyCount)
     }
