@@ -60,7 +60,7 @@ struct ToolbarView: View {
             ToolIcon(system: "sparkles", active: ui.panel == .assistant && ui.tab == .ai, pal: pal) {
                 model.openAssistant(.ai)
             }
-            ToolIcon(system: "arrowshape.turn.up.left.fill", active: ui.panel == .reply, pal: pal) {
+            ToolIcon(system: "arrowshape.turn.up.left.fill", badge: "sparkles", active: ui.panel == .reply, pal: pal) {
                 model.openReply()
             }
             ToolIcon(system: ui.panel == .dictation ? "checkmark" : "mic.fill", active: ui.panel == .dictation, pal: pal) {
@@ -177,19 +177,30 @@ struct PressScale: ButtonStyle {
 
 struct ToolIcon: View {
     let system: String
+    var badge: String? = nil
     let active: Bool
     let pal: Palette
     let action: () -> Void
 
     var body: some View {
         Button(action: action) {
-            Image(systemName: system)
-                .font(.system(size: 16, weight: .bold))
-                .foregroundColor(active ? .white : Brand.accent)
-                .frame(width: 30, height: 30)
-                .background(Circle().fill(active ? Brand.accent : pal.card).shadow(color: pal.cardShadow, radius: 0.5, y: 0.5))
-                .frame(width: 32, height: 34)
-                .contentShape(Rectangle())
+            ZStack(alignment: .topTrailing) {
+                Image(systemName: system)
+                    .font(.system(size: 16, weight: .bold))
+                    .foregroundColor(active ? .white : Brand.accent)
+                    .frame(width: 30, height: 30)
+                    .background(Circle().fill(active ? Brand.accent : pal.card).shadow(color: pal.cardShadow, radius: 0.5, y: 0.5))
+                if let badge {
+                    Image(systemName: badge)
+                        .font(.system(size: 8, weight: .heavy))
+                        .foregroundColor(active ? Brand.accent : .white)
+                        .padding(2)
+                        .background(Circle().fill(active ? Color.white : Brand.accent))
+                        .offset(x: 3, y: -3)
+                }
+            }
+            .frame(width: 32, height: 34)
+            .contentShape(Rectangle())
         }
         .buttonStyle(PressScale())
     }
@@ -255,7 +266,10 @@ extension PromptBar {
     static func placeholder(_ ui: UIState) -> String {
         switch ui.promptTarget {
         case .reply: return "How should I reply? e.g. make it sweeter, ask her out"
-        case .ask: return "Ask AI anything… the answer can be inserted"
+        case .ask:
+            return ui.panel == .reply
+                ? "Ask AI to change the selected reply, or about the message…"
+                : "Ask AI anything… the answer can be inserted"
         case .ai:
             if ui.tab == .ai && ui.replyMode { return "What should the reply say? (optional)" }
             if ui.tab == .ai { return "What should I write? \(ui.textPrefs.type.title) · \(ui.textPrefs.tone.emoji)" }
@@ -308,6 +322,7 @@ struct ReplyPanel: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 5) {
             HStack(spacing: 6) {
+                Image(systemName: "sparkles").font(.system(size: 13, weight: .bold)).foregroundColor(Brand.accent)
                 Image(systemName: "arrowshape.turn.up.left.fill").font(.system(size: 13, weight: .bold)).foregroundColor(Brand.accent)
                 Text(ui.replySource.isEmpty ? "AI Reply" : "Replying to: “\(ui.replySource)”")
                     .font(.system(size: 12, weight: .medium)).foregroundColor(pal.subtle).lineLimit(1)
@@ -363,6 +378,71 @@ struct ReplyPanel: View {
                     }
                 }
             }
+            // Feature Order tools (everything except Reply) — apply to the selected draft, or the copied message
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 5) {
+                    ForEach(AITool.replyPanelTools(ui.toolOrder)) { t in
+                        let on = ui.replyActiveTool == t && (ui.replyToolBusy || ui.replyPicker != .none || !ui.replySynonymResults.isEmpty)
+                        Button { model.useReplyTool(t) } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: t.icon).font(.system(size: 11, weight: .bold)).foregroundColor(on ? .white : Brand.accent)
+                                Text(t.title).font(.system(size: 12, weight: .semibold))
+                            }
+                            .padding(.horizontal, 9).padding(.vertical, 5)
+                            .background(Capsule().fill(on ? Brand.accent : pal.card))
+                            .foregroundColor(on ? .white : pal.text)
+                        }.buttonStyle(PressScale()).disabled(ui.replyBusy)
+                    }
+                }
+            }
+            if ui.replyPicker == .tone {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 5) {
+                        ForEach(WritingTone.allCases) { t in
+                            Button { model.changeReplyTone(t) } label: {
+                                Text("\(t.emoji) \(t.title)")
+                                    .font(.system(size: 12, weight: .semibold))
+                                    .padding(.horizontal, 9).padding(.vertical, 5)
+                                    .background(Capsule().fill(pal.card))
+                                    .foregroundColor(pal.text)
+                            }.buttonStyle(PressScale()).disabled(ui.replyToolBusy)
+                        }
+                    }
+                }
+            } else if ui.replyPicker == .translate {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 5) {
+                        ForEach(Languages.all, id: \.self) { l in
+                            let on = l == ui.translateLanguage
+                            Button { model.translateReply(to: l) } label: {
+                                Text(l)
+                                    .font(.system(size: 12, weight: .semibold))
+                                    .padding(.horizontal, 9).padding(.vertical, 5)
+                                    .background(Capsule().fill(on ? Brand.accent : pal.card))
+                                    .foregroundColor(on ? .white : pal.text)
+                            }.buttonStyle(PressScale()).disabled(ui.replyToolBusy)
+                        }
+                    }
+                }
+            } else if !ui.replySynonymResults.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 5) {
+                        Text("“\(ui.replySynonymWord)” →").font(.system(size: 12, weight: .semibold)).foregroundColor(pal.subtle)
+                        ForEach(ui.replySynonymResults, id: \.self) { w in
+                            Button { model.chooseReplySynonym(w) } label: {
+                                Text(w)
+                                    .font(.system(size: 12, weight: .semibold))
+                                    .padding(.horizontal, 9).padding(.vertical, 5)
+                                    .background(Capsule().fill(pal.card))
+                                    .foregroundColor(pal.text)
+                            }.buttonStyle(PressScale())
+                        }
+                    }
+                }
+            }
+            if let te = ui.replyToolError {
+                Text(te).font(.system(size: 12)).foregroundColor(.red).lineLimit(3)
+            }
             if let e = ui.replyError {
                 Spacer(minLength: 0)
                 HStack(spacing: 8) {
@@ -375,21 +455,24 @@ struct ReplyPanel: View {
                 ScrollView(showsIndicators: false) {
                     VStack(spacing: 6) {
                         ForEach(ui.replies) { card in
-                            Button { model.insertReply(card) } label: {
-                                HStack(alignment: .top, spacing: 8) {
+                            let selected = ui.selectedReplyID == card.id
+                            HStack(alignment: .top, spacing: 8) {
+                                Button { model.selectReply(card.id) } label: {
                                     VStack(spacing: 2) {
                                         Image(systemName: card.icon).font(.system(size: 13, weight: .bold))
                                         Text(card.title).font(.system(size: 9, weight: .bold)).multilineTextAlignment(.center)
                                     }
                                     .foregroundColor(Brand.accent)
                                     .frame(width: 62)
-                                    if card.text.isEmpty {
-                                        HStack(spacing: 6) {
-                                            ProgressView().scaleEffect(0.7)
-                                            Text("Writing…").font(.system(size: 14)).foregroundColor(pal.subtle)
-                                        }
-                                        Spacer(minLength: 0)
-                                    } else {
+                                }.buttonStyle(PressScale())
+                                if card.text.isEmpty || (ui.replyToolBusy && selected) {
+                                    HStack(spacing: 6) {
+                                        ProgressView().scaleEffect(0.7)
+                                        Text(card.text.isEmpty ? "Writing…" : "Updating…").font(.system(size: 14)).foregroundColor(pal.subtle)
+                                    }
+                                    Spacer(minLength: 0)
+                                } else {
+                                    Button { model.insertReply(card) } label: {
                                         Text(card.text)
                                             .font(.system(size: 14, weight: .medium))
                                             .foregroundColor(pal.text)
@@ -397,19 +480,21 @@ struct ReplyPanel: View {
                                             .frame(maxWidth: .infinity, alignment: .leading)
                                             .fixedSize(horizontal: false, vertical: true)
                                     }
+                                    .buttonStyle(PressScale())
                                 }
-                                .padding(.horizontal, 8).padding(.vertical, 8)
-                                .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(pal.card)
-                                    .shadow(color: pal.cardShadow, radius: 1, y: 1))
                             }
-                            .buttonStyle(PressScale())
-                            .disabled(card.text.isEmpty)
+                            .padding(.horizontal, 8).padding(.vertical, 8)
+                            .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(pal.card)
+                                .shadow(color: pal.cardShadow, radius: 1, y: 1))
+                            .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                .stroke(selected && !card.text.isEmpty ? Brand.accent : Color.clear, lineWidth: 1.5))
+                            .disabled(card.text.isEmpty && !ui.replyToolBusy)
                         }
                     }
                 }
                 if !ui.replyEngine.isEmpty {
-                    Text("\(ui.replyEngine) · \(ui.convoCount > 1 ? "remembers \(ui.convoCount) messages" : "from the \(ui.replyFrom)") · tap to insert")
-                        .font(.system(size: 10)).foregroundColor(pal.subtle).lineLimit(1)
+                    Text("\(ui.replyEngine) · \(ui.convoCount > 1 ? "remembers \(ui.convoCount) messages" : "from the \(ui.replyFrom)") · tap a reply to insert · tap a tool to change the selected one")
+                        .font(.system(size: 10)).foregroundColor(pal.subtle).lineLimit(2)
                 }
             }
         }

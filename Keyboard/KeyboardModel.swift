@@ -73,6 +73,14 @@ final class UIState: ObservableObject {
     @Published var synonymWord = ""
     @Published var synonymResults: [String] = []
     @Published var activeTool: AITool?
+    // v1.9: the 7 Feature Order tools inside the AI Reply panel
+    @Published var selectedReplyID: String?
+    @Published var replyPicker: ToolPicker = .none
+    @Published var replyActiveTool: AITool?
+    @Published var replyToolError: String?
+    @Published var replyToolBusy = false
+    @Published var replySynonymWord = ""
+    @Published var replySynonymResults: [String] = []
 }
 
 /// What the suggestion bar is showing besides normal predictions.
@@ -1203,7 +1211,9 @@ final class KeyboardModel: KeyGridDelegate, EmojiPanelDelegate {
         let p = ui.prompt.trimmingCharacters(in: .whitespacesAndNewlines)
         if ui.promptTarget == .ask {
             setPromptFocused(false)
-            if !p.isEmpty { askAI(p) }
+            if !p.isEmpty {
+                if ui.panel == .reply { replyAskAI(p) } else { askAI(p) }
+            }
             return
         }
         if ui.promptTarget == .ai && ui.tab == .ai {
@@ -1633,6 +1643,13 @@ final class KeyboardModel: KeyGridDelegate, EmojiPanelDelegate {
         ui.replyError = nil
         ui.replyBusy = true
         ui.replyEngine = ""
+        replyToolGen.next()
+        ui.selectedReplyID = nil
+        ui.replyPicker = .none
+        ui.replySynonymResults = []
+        ui.replyToolError = nil
+        ui.replyToolBusy = false
+        ui.replyActiveTool = nil
         ui.replies = ui.replyStyles.compactMap { ReplyCore.style($0) }.map { ReplyCard(id: $0.id, title: $0.title, icon: $0.icon, text: "") }
         let g = replyGen.next()
         let gen = replyGen
@@ -1651,6 +1668,9 @@ final class KeyboardModel: KeyGridDelegate, EmojiPanelDelegate {
                     return c
                 }
                 state.replyEngine = engine
+                    if state.selectedReplyID == nil || !state.replies.contains(where: { $0.id == state.selectedReplyID && !$0.text.isEmpty }) {
+                        state.selectedReplyID = state.replies.first(where: { !$0.text.isEmpty })?.id
+                    }
             }
             DispatchQueue.main.async { if gen.isCurrent(g) { state.replyBusy = false } }
         }
@@ -1676,6 +1696,14 @@ final class KeyboardModel: KeyGridDelegate, EmojiPanelDelegate {
         generateReplies()
     }
 
+    func selectReply(_ id: String) {
+        gridFeedback()
+        ui.selectedReplyID = id
+        ui.replyPicker = .none
+        ui.replySynonymResults = []
+        ui.replyToolError = nil
+    }
+
     func insertReply(_ card: ReplyCard) {
         gridFeedback()
         guard !card.text.isEmpty else { return }
@@ -1683,6 +1711,184 @@ final class KeyboardModel: KeyGridDelegate, EmojiPanelDelegate {
         store.remember("me", card.text)
         ui.convoCount = store.conversation.count
         setPanel(.none)
+    }
+
+    // MARK: Feature Order tools inside AI Reply (transform a draft, then insert)
+
+    private let replyToolGen = Generation()
+
+    private func currentReplyTarget(for tool: AITool) -> ReplyToolTarget? {
+        ReplyToolApply.target(tool: tool, selectedID: ui.selectedReplyID,
+                              drafts: ui.replies.map { (id: $0.id, text: $0.text) },
+                              incoming: ui.replySource)
+    }
+
+    func useReplyTool(_ t: AITool) {
+        gridFeedback()
+        ui.replyToolError = nil
+        ui.replySynonymResults = []
+        guard t != .reply, !ui.replyBusy else { return }
+        switch t {
+        case .reply:
+            break
+        case .toneChanger:
+            ui.replyPicker = ui.replyPicker == .tone ? .none : .tone
+            ui.replyActiveTool = ui.replyPicker == .tone ? t : nil
+        case .translate:
+            ui.replyPicker = ui.replyPicker == .translate ? .none : .translate
+            ui.replyActiveTool = ui.replyPicker == .translate ? t : nil
+        case .askAI:
+            ui.replyPicker = .none
+            ui.replyActiveTool = t
+            ui.promptTarget = .ask
+            ui.prompt = ""
+            setPromptFocused(true)
+        case .continueText, .checkGrammar, .paraphrase:
+            ui.replyPicker = .none
+            ui.replyActiveTool = t
+            startReplyTool(t)
+        case .findSynonyms:
+            ui.replyPicker = .none
+            ui.replyActiveTool = t
+            findReplySynonyms()
+        }
+    }
+
+    func changeReplyTone(_ tone: WritingTone) {
+        gridFeedback()
+        guard let tgt = currentReplyTarget(for: .toneChanger) else { missingReplyTarget(.toneChanger); return }
+        runReplyTask(.tone(tone, text: tgt.text), tool: .toneChanger, target: tgt)
+    }
+
+    func translateReply(to lang: String) {
+        gridFeedback()
+        ui.translateLanguage = lang
+        store.translateLanguage = lang
+        guard let tgt = currentReplyTarget(for: .translate) else { missingReplyTarget(.translate); return }
+        runReplyTask(.translate(tgt.text, language: lang), tool: .translate, target: tgt)
+    }
+
+    func replyAskAI(_ q: String) {
+        let tgt = currentReplyTarget(for: .askAI)
+        let ctx: String
+        switch tgt {
+        case .draft(_, let text):
+            ctx = "Reply draft I wrote:\n\"\"\"\n\(text)\n\"\"\"\n\nIncoming message:\n\"\"\"\n\(ui.replySource)\n\"\"\""
+        case .incoming(let text):
+            ctx = "Incoming message:\n\"\"\"\n\(text)\n\"\"\""
+        case .none:
+            ctx = ui.replySource.isEmpty ? "" : "Incoming message:\n\"\"\"\n\(ui.replySource)\n\"\"\""
+        }
+        runReplyTask(.ask(question: q, context: String(ctx.suffix(2000))), tool: .askAI, target: tgt)
+    }
+
+    private func missingReplyTarget(_ tool: AITool) {
+        ui.replyToolError = ui.replySource.isEmpty
+            ? "Copy the message you want to answer, generate a reply, then tap \(tool.title)."
+            : "Generate a reply first, then tap \(tool.title) to change it."
+    }
+
+    private func startReplyTool(_ tool: AITool) {
+        guard let tgt = currentReplyTarget(for: tool) else { missingReplyTarget(tool); return }
+        let task: AITask
+        switch tool {
+        case .continueText: task = .continueText(tgt.text)
+        case .checkGrammar: task = .checkGrammar(tgt.text)
+        case .paraphrase: task = .paraphrase(tgt.text)
+        default: return
+        }
+        runReplyTask(task, tool: tool, target: tgt)
+    }
+
+    private func findReplySynonyms() {
+        guard let tgt = currentReplyTarget(for: .findSynonyms),
+              let r = ReplyToolApply.replaceLastWord(tgt.text, with: "") else {
+            ui.replyToolError = "Generate a reply first, then tap Find Synonyms — it offers alternatives for the last word of the selected reply."
+            return
+        }
+        let word = r.word
+        ui.replySynonymWord = word
+        let local = Thesaurus.shared.synonyms(for: word, limit: 8)
+        if !local.isEmpty { ui.replySynonymResults = local; return }
+        ui.replyToolBusy = true
+        let state = ui
+        let allow = controller?.hasFullAccess ?? false
+        let g = replyToolGen.next()
+        let gen = replyToolGen
+        Task {
+            let out = try? await AIService.runTask(.synonyms(word: word, sentence: String(tgt.text.suffix(200))), allowNetwork: allow)
+            await MainActor.run {
+                guard gen.isCurrent(g) else { return }
+                state.replyToolBusy = false
+                let list = out.map { AITask.parseSynonyms($0.text, excluding: word) } ?? []
+                if list.isEmpty { state.replyToolError = "No synonyms found for “\(word)”." } else { state.replySynonymResults = list }
+            }
+        }
+    }
+
+    func chooseReplySynonym(_ s: String) {
+        gridFeedback()
+        guard let tgt = currentReplyTarget(for: .findSynonyms),
+              let r = ReplyToolApply.replaceLastWord(tgt.text, with: s),
+              r.word.lowercased() == ui.replySynonymWord.lowercased() else {
+            ui.replySynonymResults = []
+            return
+        }
+        applyReplyToolResult(r.text, target: tgt, tool: .findSynonyms)
+        ui.replySynonymResults = []
+        ui.replySynonymWord = s
+    }
+
+    private func runReplyTask(_ task: AITask, tool: AITool, target: ReplyToolTarget?) {
+        ui.replyToolBusy = true
+        ui.replyToolError = nil
+        ui.replyActiveTool = tool
+        if ui.promptFocused { setPromptFocused(false) }
+        let g = replyToolGen.next()
+        let gen = replyToolGen
+        let state = ui
+        let allow = controller?.hasFullAccess ?? false
+        let append = (tool == .continueText)
+        let original = target?.text ?? ""
+        Task {
+            do {
+                let out = try await AIService.runTask(task, allowNetwork: allow)
+                await MainActor.run {
+                    guard gen.isCurrent(g) else { return }
+                    var text = out.text
+                    if append { text = ReplyToolApply.appendContinuation(original: original, addition: text) }
+                    applyReplyToolResult(text, target: target, tool: tool, engine: out.engine)
+                    state.replyToolBusy = false
+                }
+            } catch {
+                let msg = error.localizedDescription
+                await MainActor.run {
+                    guard gen.isCurrent(g) else { return }
+                    state.replyToolError = msg
+                    state.replyToolBusy = false
+                }
+            }
+        }
+    }
+
+    private func applyReplyToolResult(_ text: String, target: ReplyToolTarget?, tool: AITool, engine: String? = nil) {
+        guard !text.isEmpty else { return }
+        if let engine { ui.replyEngine = engine }
+        switch target {
+        case .draft(let id, _):
+            if let i = ui.replies.firstIndex(where: { $0.id == id }) {
+                ui.replies[i].text = text
+                ui.selectedReplyID = id
+            }
+        case .incoming, .none:
+            let id = "tool-\(tool.rawValue)"
+            if let i = ui.replies.firstIndex(where: { $0.id == id }) {
+                ui.replies[i].text = text
+            } else {
+                ui.replies.insert(ReplyCard(id: id, title: tool.title, icon: tool.icon, text: text), at: 0)
+            }
+            ui.selectedReplyID = id
+        }
     }
 
     // MARK: Typing latency (measured in the key grid, shown in the app's diagnostics)
