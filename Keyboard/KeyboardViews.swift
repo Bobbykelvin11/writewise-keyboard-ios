@@ -389,8 +389,8 @@ struct ToolbarView: View {
                 .font(.system(size: 20, weight: .bold))
                 .foregroundColor(.white)
                 .frame(width: 42, height: 42)
-                .background(Circle().fill(ui.sparkleBusy ? Brand.accent : Color(white: ui.isDark ? 0.42 : 0.62)).shadow(color: pal.cardShadow, radius: 0.5, y: 0.5))
-                .opacity(ui.sparkleBusy ? 0.85 : 1)
+                .background(Circle().fill(Brand.accent).shadow(color: Brand.accent.opacity(0.45), radius: 3, y: 1))
+                .opacity(ui.sparkleBusy ? 0.7 : 1)
         }
         .buttonStyle(PressScale())
         .onLongPressGesture(minimumDuration: 0.4, perform: { model.undoLastChange() })

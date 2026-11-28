@@ -2475,10 +2475,12 @@ final class KeyboardModel: KeyGridDelegate, EmojiPanelDelegate {
     private var undoSelectionOnly = false
 
     private var sparkleRound = 0
-    private var sparkleJob: SparkleJob = .improve
+    private var sparkleFirstJob: SparkleJob = .improve
+    /// The last full result sparkle wrote; if the field no longer holds it, the next tap starts fresh.
+    private var sparkleLastOutput = ""
 
-    /// Sparkle: the do-everything AI. Auto-picks the job for the field text and writes the result into the field.
-    /// Long → summarize; pasted incoming message → reply; your typed draft → fix & improve; else improve.
+    /// Sparkle: the do-everything AI on the message field. First tap picks the job; each further tap
+    /// replaces the field with a different version built from the ORIGINAL text.
     func sparkleTapped() {
         gridFeedback()
         if ui.panel == .dictation { finishDictation() }
@@ -2490,12 +2492,15 @@ final class KeyboardModel: KeyGridDelegate, EmojiPanelDelegate {
             showToast("Type or paste some text in the message field first")
             return
         }
-        if sparkleOriginal == nil {
+        let norm: (String) -> String = { $0.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ") }
+        let continuing = sparkleOriginal != nil && !sparkleLastOutput.isEmpty && norm(visible) == norm(sparkleLastOutput)
+        if continuing {
+            sparkleRound += 1
+        } else {
             sparkleOriginal = visible
             sparkleRound = 0
-            sparkleJob = SparkleJob.pick(visible, typedByUser: typedChars * 2 >= visible.count)
-        } else {
-            sparkleRound += 1
+            sparkleFirstJob = SparkleJob.pick(visible, typedByUser: typedChars * 2 >= visible.count)
+            undoOriginal = visible
         }
         let source = sparkleOriginal ?? visible
         if undoOriginal == nil { undoOriginal = source }
@@ -2503,35 +2508,27 @@ final class KeyboardModel: KeyGridDelegate, EmojiPanelDelegate {
         sparkleSelectionOnly = gathered.selected
         sparkleWritten = ""
         ui.sparkleBusy = true
-        let job = sparkleJob
+        let job = SparkleJob.cycle(first: sparkleFirstJob, round: sparkleRound)
         let action: WriteAction
-        var extra: String
         switch job {
-        case .summarize:
-            action = .summarize
-            extra = "Summarize it clearly and briefly."
-        case .reply:
-            action = .reply
-            extra = "Write only the reply message, ready to send."
-        case .fixAndImprove:
-            action = .improve
-            extra = "This is my own draft. Fix grammar and spelling, then improve clarity and flow. Keep my meaning, voice and language. Do not answer it or add new content."
-        case .improve:
-            action = .improve
-            extra = "Improve clarity and flow and fix any mistakes. Keep the meaning, voice and language."
+        case .summarize: action = .summarize
+        case .reply: action = .reply
+        case .expand, .rewriteDetailed: action = .lengthen
+        case .improve: action = .improve
         }
-        if sparkleRound > 0 { extra += " Give a different version from before (variation \(sparkleRound + 1))." }
+        let extra = job.instructions(variation: sparkleRound)
         let g = sparkleGen.next()
         let allow = controller?.hasFullAccess ?? false
         let state = ui
         Task { [weak self] in
             do {
-                _ = try await AIService.runStreaming(action, text: source, prompt: extra, allowNetwork: allow) { chunk, _ in
+                let out = try await AIService.runStreaming(action, text: source, prompt: extra, allowNetwork: allow, long: true) { chunk, _ in
                     self?.writeSparkleChunk(chunk, gen: g)
                 }
                 await MainActor.run {
                     guard let self = self, self.sparkleGen.isCurrent(g) else { return }
                     state.sparkleBusy = false
+                    self.sparkleLastOutput = self.sparkleWritten.isEmpty ? out.text : self.sparkleWritten
                     self.presentUndo(label: job.label, isFixed: false)
                 }
             } catch {
@@ -2539,7 +2536,7 @@ final class KeyboardModel: KeyGridDelegate, EmojiPanelDelegate {
                 await MainActor.run {
                     guard let self = self, self.sparkleGen.isCurrent(g) else { return }
                     state.sparkleBusy = false
-                    if self.sparkleWritten.isEmpty { self.undoOriginal = nil; self.sparkleOriginal = nil }
+                    if self.sparkleWritten.isEmpty && self.sparkleRound == 0 { self.undoOriginal = nil; self.sparkleOriginal = nil }
                     self.showToast(msg)
                 }
             }
@@ -2618,7 +2615,7 @@ final class KeyboardModel: KeyGridDelegate, EmojiPanelDelegate {
 
     /// Per keystroke: just flag checks, no layout and no proxy reads.
     func dismissUndoIfTyping() {
-        if sparkleOriginal != nil { sparkleOriginal = nil }
+        if sparkleOriginal != nil, !ui.sparkleBusy { sparkleOriginal = nil; sparkleLastOutput = "" }
         if undoOriginal != nil, !ui.sparkleBusy { clearUndo() }
     }
 
