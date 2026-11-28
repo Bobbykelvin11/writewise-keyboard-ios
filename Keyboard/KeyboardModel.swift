@@ -174,7 +174,11 @@ final class KeyboardModel: KeyGridDelegate {
         }
         p.insertText(s)
         if shift == .on { setShift(.off) }
-        if page != .letters && (s == " " || s == "'") { setPage(.letters) }
+        if page != .letters {
+            // like iOS: 123/#+= go back to letters after space or sentence punctuation
+            let prevIsDigit = (p.documentContextBeforeInput?.dropLast().last?.isNumber) ?? false
+            if s == " " || s == "'" || s == "!" || s == "?" || s == "\"" || ((s == "." || s == ",") && !prevIsDigit) { setPage(.letters) }
+        }
         if isBoundary { updateAutoShift() }
         scheduleCheck()
     }
@@ -393,6 +397,9 @@ final class KeyboardModel: KeyGridDelegate {
                 // without a correction, don't offer one in the bar either
                 preds = preds.filter { !$0.isEmpty }
             }
+            while preds.count < 3 { preds.append("") }      // always 3 iOS-style slots
+            if preds.count > 3 { preds = Array(preds.prefix(3)) }
+            let finalPreds = preds, finalIndex = corrIndex
             let tone = toneOn ? ToneDetector.detect(before) : nil
             DispatchQueue.main.async {
                 guard let self = self, g.isCurrent(token) else { return }
@@ -400,8 +407,8 @@ final class KeyboardModel: KeyGridDelegate {
                 if self.ui.issues.map(\.id) != issues.map(\.id) {
                     withAnimation(.spring(response: 0.32, dampingFraction: 0.82)) { self.ui.issues = issues }
                 }
-                if self.ui.predictions != preds { self.ui.predictions = preds }
-                if self.ui.correctionIndex != corrIndex { self.ui.correctionIndex = corrIndex }
+                if self.ui.predictions != finalPreds { self.ui.predictions = finalPreds }
+                if self.ui.correctionIndex != finalIndex { self.ui.correctionIndex = finalIndex }
                 self.cachedCorrection = (correct && !partialWord.isEmpty) ? (partialWord, found?.fix) : nil
                 if self.ui.tone != tone { self.ui.tone = tone }
             }
@@ -457,6 +464,7 @@ final class KeyboardModel: KeyGridDelegate {
 
     func choosePrediction(_ raw: String) {
         gridFeedback()
+        guard !raw.isEmpty else { return }
         var w = raw
         var literal = false
         if w.hasPrefix("“") && w.hasSuffix("”") { w = String(w.dropFirst().dropLast()); literal = true }

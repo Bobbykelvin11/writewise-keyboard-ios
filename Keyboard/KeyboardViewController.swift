@@ -9,7 +9,7 @@ final class KeyboardViewController: UIInputViewController {
     private var topHeight: NSLayoutConstraint!
     private var totalHeight: NSLayoutConstraint!
 
-    static let gridHeight: CGFloat = 216
+    static let gridHeight: CGFloat = 224   // 4 × 55 pt rows (44 pt keys, 11 pt gaps) + 4 pt
     static let toolbarHeight: CGFloat = 40
     static let promptHeight: CGFloat = 46
 

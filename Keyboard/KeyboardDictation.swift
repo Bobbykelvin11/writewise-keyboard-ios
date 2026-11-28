@@ -56,8 +56,10 @@ final class KeyboardDictation {
     private var engine: AVAudioEngine?
     private let pcmFormat = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: WebAudioCapture.sampleRate, channels: 1, interleaved: true)!
 
-    private var committed = ""
-    private var current = ""
+    /// Everything said this session; survives pauses, task restarts and errors until Done/Cancel.
+    private var acc = DictationAccumulator()
+    private var consecutiveErrors = 0
+    private var captureRestarts = 0
     private var samples: [Int16] = []
     private let maxSamples = Int(WebAudioCapture.sampleRate) * 180   // keep up to 3 min for the file fallback
     private var receivedAudio = false
@@ -72,7 +74,7 @@ final class KeyboardDictation {
     private var lastLevel: CFTimeInterval = 0
     private(set) var log: [String] = []
 
-    var fullText: String { [committed, current].filter { !$0.isEmpty }.joined(separator: " ") }
+    var fullText: String { acc.text }
 
     init(capture: WebAudioCapture, host: UIView) {
         self.capture = capture
@@ -197,7 +199,6 @@ final class KeyboardDictation {
         req.addsPunctuation = true
         req.taskHint = .dictation
         request = req
-        current = ""
         task = rec.recognitionTask(with: req) { [weak self] result, error in
             DispatchQueue.main.async { self?.handleResult(result, error, req) }
         }
@@ -258,10 +259,18 @@ final class KeyboardDictation {
             } else {
                 startEngineFallback(reason: reason)
             }
-        } else {
-            // Mic was interrupted mid-way (call, Siri…): keep what we have.
-            stop { [weak self] t in self?.completionPassthrough(t) }
+        } else if captureRestarts < 5 {
+            // Mic was interrupted mid-way: keep the text and pick the mic back up. Only Done ends it.
+            captureRestarts += 1
+            acc.endSegment()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
+                guard let self = self, !self.stopped, !self.finished else { return }
+                self.note("WebKit capture restart #\(self.captureRestarts)")
+                self.capture.start()
+                self.startRecognition()
+            }
         }
+        // else: leave the transcript on screen; Done still inserts it
     }
 
     private var passthrough: ((String) -> Void)?
@@ -338,29 +347,28 @@ final class KeyboardDictation {
     private func handleResult(_ result: SFSpeechRecognitionResult?, _ error: Error?, _ req: SFSpeechAudioBufferRecognitionRequest) {
         guard req === request, !finished else { return }
         if let r = result {
-            current = r.bestTranscription.formattedString
-            onText?(fullText)
+            consecutiveErrors = 0
+            acc.partial(r.bestTranscription.formattedString)   // longest/latest per segment, never wiped by silence
+            onText?(acc.text)
             if r.isFinal {
+                acc.endSegment()
                 if stopped { complete(); return }
-                committed = fullText
-                current = ""
-                startRecognition()
+                startRecognition()                                // silence never ends the session
                 return
             }
         }
         if let error = error {
+            acc.endSegment()
             let ns = error as NSError
-            let silent = ns.domain == "kAFAssistantErrorDomain" && (ns.code == 1110 || ns.code == 216 || ns.code == 203)
+            let silent = ns.domain == "kAFAssistantErrorDomain" && (ns.code == 1110 || ns.code == 216 || ns.code == 203 || ns.code == 1101)
             if !silent { speechErrors.append(Self.describe(error)) }
             if stopped { complete(); return }
-            committed = fullText
-            current = ""
-            speechRestarts += 1
-            if speechRestarts <= 6 {
-                startRecognition()          // keep listening; PCM is still buffered for the file fallback
-            } else {
-                request = nil
-                task = nil
+            consecutiveErrors += 1
+            guard consecutiveErrors <= 30 else { request = nil; task = nil; return }   // keep the mic; file fallback on Done
+            let delay = consecutiveErrors > 3 ? 0.5 : 0.0
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+                guard let self = self, !self.stopped, !self.finished else { return }
+                self.startRecognition()
             }
         }
     }
@@ -368,8 +376,7 @@ final class KeyboardDictation {
     private func rollover() {
         guard !stopped, !finished, !usingEngine else { return }
         let oldTask = task, oldReq = request
-        committed = fullText
-        current = ""
+        acc.endSegment()
         startRecognition()
         oldReq?.endAudio()
         oldTask?.finish()
