@@ -375,6 +375,21 @@ final class Lexicon {
 
     func rank(_ w: String) -> Int? { ranks[w] }
 
+    /// Swipe-typing decoder over the same word list (built once, on first use, off the main thread).
+    private var swipe: SwipeDecoder?
+    func swipeDecoder() -> SwipeDecoder? {
+        ensureLoaded()
+        lock.lock(); defer { lock.unlock() }
+        if swipe == nil, !ranks.isEmpty { swipe = SwipeDecoder(ranks: ranks) }
+        return swipe
+    }
+
+    /// Completion for a partial word from the word list ("recei" -> "receive"), common words only.
+    func completion(for partial: String) -> String? {
+        guard partial.count >= 2, let idx = index, let c = idx.bestCompletion(partial.lowercased()), c.rank < 20_000 else { return nil }
+        return SpellCore.matchCase(c.word, like: partial)
+    }
+
     /// Sorted index for the live (while-typing) autocorrect; nil until the list has loaded.
     private var prefixIndex: PrefixIndex?
     var index: PrefixIndex? { lock.lock(); defer { lock.unlock() }; return prefixIndex }
