@@ -112,11 +112,273 @@ struct TopBarView: View {
             if ui.promptFocused {
                 PromptBar(model: model, ui: ui, pal: pal)
                     .frame(height: KeyboardViewController.promptHeight)
+            } else if ui.panel != .none {
+                ActionStrip(model: model, ui: ui, dict: dict, pal: pal)
+                    .frame(height: KeyboardViewController.stripContent)
+            } else if ui.undoVisible {
+                UndoChipStrip(model: model, ui: ui, pal: pal)
+                    .frame(height: KeyboardViewController.stripCompact)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .background(pal.background)
         .environment(\.colorScheme, ui.isDark ? .dark : .light)
+    }
+}
+
+struct UndoChipStrip: View {
+    let model: KeyboardModel
+    @ObservedObject var ui: UIState
+    let pal: Palette
+
+    var body: some View {
+        HStack(spacing: 10) {
+            if ui.undoIsFixed {
+                Text("Fixed")
+                    .font(.system(size: 16, weight: .bold))
+                    .foregroundColor(.white)
+                    .padding(.horizontal, 12).padding(.vertical, 7)
+                    .background(Capsule().fill(Brand.teal))
+            } else {
+                Text(ui.undoLabel)
+                    .font(.system(size: 16, weight: .bold))
+                    .foregroundColor(pal.text)
+                    .lineLimit(1)
+            }
+            Spacer(minLength: 8)
+            Button(action: model.undoLastChange) {
+                Text("Undo")
+                    .font(.system(size: 16, weight: .bold))
+                    .foregroundColor(.white)
+                    .padding(.horizontal, 16).padding(.vertical, 8)
+                    .background(Capsule().fill(Brand.accent))
+            }
+            .buttonStyle(PressScale())
+        }
+        .padding(.horizontal, 12)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(pal.background)
+    }
+}
+
+struct ActionStrip: View {
+    let model: KeyboardModel
+    @ObservedObject var ui: UIState
+    @ObservedObject var dict: DictationState
+    let pal: Palette
+
+    var body: some View {
+        Group {
+            switch ui.panel {
+            case .menu: menuGrid
+            case .reply: replyPreview
+            case .assistant: toolPreview
+            case .summary: toolPreview
+            case .dictation: voiceStrip
+            case .settings: KeyboardSettingsPanel(model: model, ui: ui, pal: pal)
+            case .issues: IssuesPanel(model: model, ui: ui, pal: pal)
+            case .none: EmptyView()
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        .background(pal.background)
+    }
+
+    var menuGrid: some View {
+        VStack(spacing: 6) {
+            HStack {
+                Text("Tools").font(.system(size: 15, weight: .bold)).foregroundColor(pal.text)
+                Spacer()
+                Button(action: model.closePanel) {
+                    Image(systemName: "xmark.circle.fill").font(.system(size: 22)).foregroundColor(pal.subtle)
+                }.buttonStyle(PressScale())
+            }
+            .padding(.horizontal, 10)
+            LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 6), count: 4), spacing: 6) {
+                ForEach(ui.toolOrder) { t in
+                    Button { model.chooseMenuTool(t) } label: {
+                        VStack(spacing: 3) {
+                            Image(systemName: t.icon)
+                                .font(.system(size: 18, weight: .bold))
+                                .foregroundColor(.white)
+                                .frame(width: 36, height: 36)
+                                .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(Brand.accent))
+                            Text(t.title)
+                                .font(.system(size: 10, weight: .bold))
+                                .foregroundColor(pal.text)
+                                .lineLimit(2)
+                                .minimumScaleFactor(0.75)
+                                .multilineTextAlignment(.center)
+                        }
+                        .frame(maxWidth: .infinity, minHeight: 54)
+                    }
+                    .buttonStyle(PressScale())
+                }
+            }
+            .padding(.horizontal, 8)
+        }
+        .padding(.vertical, 4)
+    }
+
+    var previewText: String {
+        if ui.panel == .reply { return ui.replyText }
+        if !ui.summaryText.isEmpty { return ui.summaryText }
+        return ui.result ?? ""
+    }
+
+    var previewBusy: Bool {
+        if ui.panel == .reply { return ui.replyBusy }
+        if ui.panel == .summary { return ui.summaryBusy }
+        return ui.busy
+    }
+
+    var previewError: String? {
+        if ui.panel == .reply { return ui.replyError }
+        if ui.panel == .summary { return ui.summaryError }
+        return ui.errorText
+    }
+
+    var replyPreview: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 6) {
+                Text("Reply").font(.system(size: 14, weight: .bold)).foregroundColor(pal.text)
+                Spacer()
+                close
+            }
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    ForEach(ui.replyStyles, id: \.self) { id in
+                        let on = ui.replyBlendIDs.contains(id)
+                        Button { model.toggleBlendStyle(id) } label: {
+                            Text(ReplyCore.style(id)?.title ?? id)
+                                .font(.system(size: 12, weight: .bold))
+                                .foregroundColor(on ? .white : pal.text)
+                                .padding(.horizontal, 10).padding(.vertical, 6)
+                                .background(Capsule().fill(on ? Brand.accent : pal.card))
+                        }
+                        .buttonStyle(PressScale())
+                    }
+                }
+            }
+            previewBody
+        }
+        .padding(.horizontal, 10).padding(.vertical, 4)
+    }
+
+    var toolPreview: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack {
+                Text(ui.activeTool?.title ?? (ui.panel == .summary ? "Result" : "Result"))
+                    .font(.system(size: 14, weight: .bold)).foregroundColor(pal.text)
+                Spacer()
+                close
+            }
+            previewBody
+        }
+        .padding(.horizontal, 10).padding(.vertical, 4)
+    }
+
+    var previewBody: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            if previewBusy {
+                HStack(spacing: 8) {
+                    ProgressView().scaleEffect(0.85)
+                    Text("Writing…").font(.system(size: 16, weight: .semibold)).foregroundColor(pal.subtle)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+            } else if let e = previewError, previewText.isEmpty {
+                Text(e).font(.system(size: 14, weight: .semibold)).foregroundColor(.red).lineLimit(3)
+            } else {
+                Text(previewText.isEmpty ? "Pick a tool. Nothing is changed until you tap Apply." : previewText)
+                    .font(.system(size: 17, weight: .semibold))
+                    .foregroundColor(previewText.isEmpty ? pal.subtle : pal.text)
+                    .lineLimit(4)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            }
+            HStack(spacing: 8) {
+                Button(action: model.applyPreviewResult) {
+                    Text("Apply")
+                        .font(.system(size: 15, weight: .bold))
+                        .foregroundColor(.white)
+                        .padding(.horizontal, 16).padding(.vertical, 7)
+                        .background(Capsule().fill(Brand.teal.opacity(previewText.isEmpty || previewBusy ? 0.45 : 1)))
+                }
+                .disabled(previewText.isEmpty || previewBusy)
+                .buttonStyle(PressScale())
+                if !previewText.isEmpty {
+                    Button { model.copyOutput(previewText, errorSlot: ui.panel == .reply ? .reply : .assistant) } label: {
+                        Text("Copy").font(.system(size: 14, weight: .bold)).foregroundColor(pal.text)
+                    }.buttonStyle(PressScale())
+                    Button {
+                        if ui.panel == .reply { model.generateReplies() }
+                        else if let a = ui.lastAction { model.run(a) }
+                        else { model.retrySummary() }
+                    } label: {
+                        Text("Retry").font(.system(size: 14, weight: .bold)).foregroundColor(pal.text)
+                    }.buttonStyle(PressScale())
+                }
+                Spacer()
+            }
+        }
+    }
+
+    var close: some View {
+        Button(action: model.closePanel) {
+            Image(systemName: "xmark.circle.fill").font(.system(size: 22)).foregroundColor(pal.subtle)
+        }.buttonStyle(PressScale())
+    }
+
+    var voiceStrip: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 8) {
+                Text(titleForVoice)
+                    .font(.system(size: 14, weight: .bold)).foregroundColor(pal.text)
+                Spacer()
+                Picker("", selection: Binding(get: { dict.voiceMode }, set: { model.setVoiceMode($0) })) {
+                    ForEach(VoiceMode.allCases) { Text($0.title).tag($0) }
+                }
+                .pickerStyle(.segmented)
+                .frame(maxWidth: 210)
+                close
+            }
+            if case .error(let e) = dict.phase {
+                ScrollView {
+                    Text(e.message).font(.system(size: 14, weight: .semibold)).foregroundColor(pal.text)
+                }
+                Button(action: model.micHandoff) {
+                    Text("Open WriteWise to dictate")
+                        .font(.system(size: 13, weight: .bold)).foregroundColor(Brand.accent)
+                }.buttonStyle(PressScale())
+            } else if !dict.readyText.isEmpty {
+                Text(dict.readyText)
+                    .font(.system(size: 18, weight: .bold))
+                    .foregroundColor(pal.text)
+                    .lineLimit(4)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                Button(action: model.insertReadyTranscript) {
+                    Text("Insert")
+                        .font(.system(size: 16, weight: .bold))
+                        .foregroundColor(.white)
+                        .padding(.horizontal, 18).padding(.vertical, 7)
+                        .background(Capsule().fill(Brand.teal))
+                }.buttonStyle(PressScale())
+            } else {
+                Text(dict.transcript.isEmpty ? "Listening… keys stay visible. Tap the mic when you’re done." : dict.transcript)
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundColor(dict.transcript.isEmpty ? pal.subtle : pal.text)
+                    .lineLimit(4)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            }
+        }
+        .padding(.horizontal, 10).padding(.vertical, 4)
+    }
+
+    var titleForVoice: String {
+        if case .error = dict.phase { return "Voice" }
+        if !dict.readyText.isEmpty { return "Voice" }
+        if case .finishing = dict.phase { return "Finishing" }
+        if case .starting = dict.phase { return "Starting" }
+        return "Listening"
     }
 }
 
@@ -191,17 +453,20 @@ struct ToolbarView: View {
         .accessibilityLabel(recording ? "Stop dictation" : "Dictate")
     }
 
-    /// Grey circular sparkle — summarize the copied / selected message, or improve a draft.
+    /// Grey circular sparkle — improves or summarizes the text already in the message field, in place.
     var sparkleButton: some View {
-        Button(action: model.openSummary) {
+        Button(action: model.sparkleTapped) {
             Image(systemName: "sparkles")
                 .font(.system(size: 20, weight: .bold))
                 .foregroundColor(.white)
                 .frame(width: 42, height: 42)
-                .background(Circle().fill(Color(white: ui.isDark ? 0.42 : 0.62)).shadow(color: pal.cardShadow, radius: 0.5, y: 0.5))
+                .background(Circle().fill(ui.sparkleBusy ? Brand.accent : Color(white: ui.isDark ? 0.42 : 0.62)).shadow(color: pal.cardShadow, radius: 0.5, y: 0.5))
+                .opacity(ui.sparkleBusy ? 0.85 : 1)
         }
         .buttonStyle(PressScale())
-        .accessibilityLabel("Summarize and improve")
+        .onLongPressGesture(minimumDuration: 0.4, perform: { model.undoLastChange() })
+        .accessibilityLabel("Improve or summarize in the message field")
+        .disabled(ui.sparkleBusy)
     }
 
     var badge: some View {
@@ -840,6 +1105,12 @@ struct KeyboardSettingsPanel: View {
                     row("Theme") {
                         Picker("", selection: Binding(get: { ui.theme }, set: { model.setTheme($0) })) {
                             ForEach(AppTheme.allCases) { Text($0.title).tag($0) }
+                        }.pickerStyle(.segmented)
+                    }
+                    toggle("Auto Grammar", ui.autoGrammarOn, model.setAutoGrammar)
+                    row("Voice Mode") {
+                        Picker("", selection: Binding(get: { ui.voiceMode }, set: { model.setVoiceMode($0) })) {
+                            ForEach(VoiceMode.allCases) { Text($0.title).tag($0) }
                         }.pickerStyle(.segmented)
                     }
                     toggle("Bold keys", ui.boldKeys, model.setBoldKeys)

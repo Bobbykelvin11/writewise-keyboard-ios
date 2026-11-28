@@ -13,7 +13,17 @@ final class Dictator: ObservableObject {
     private let engine = AVAudioEngine()
     private var request: SFSpeechAudioBufferRecognitionRequest?
     private var task: SFSpeechRecognitionTask?
-    private let recognizer = SFSpeechRecognizer(locale: Locale(identifier: "en-US"))
+    private var recognizer: SFSpeechRecognizer?
+
+    private static func preferredRecognizer() -> SFSpeechRecognizer? {
+        for id in ["en-NG", "en_NG"] {
+            if let r = SFSpeechRecognizer(locale: Locale(identifier: id)), r.isAvailable { return r }
+        }
+        if let r = SFSpeechRecognizer(locale: Locale(identifier: "en-US")), r.isAvailable { return r }
+        if let r = SFSpeechRecognizer(locale: Locale.current), r.isAvailable { return r }
+        return SFSpeechRecognizer()
+    }
+
     private var committed = ""
 
     func toggle() { isRecording ? stop() : start() }
@@ -38,6 +48,7 @@ final class Dictator: ObservableObject {
     private var errorsInARow = 0
 
     private func begin() {
+        recognizer = Self.preferredRecognizer()
         guard let rec = recognizer, rec.isAvailable else {
             status = "Speech recognition isn't available right now."
             return
@@ -80,7 +91,12 @@ final class Dictator: ObservableObject {
         if rec.supportsOnDeviceRecognition && rec.locale.identifier.hasPrefix("en") { req.requiresOnDeviceRecognition = true }
         req.addsPunctuation = true
         req.taskHint = .dictation
-        req.contextualStrings = Array(SharedStore.shared.personalWords.prefix(100))
+        let store = SharedStore.shared
+        let mem = store.voiceMemory
+        req.contextualStrings = PidginEnglish.recognizerHints(
+            custom: store.voiceCorrections + mem.corrections,
+            personal: store.personalWords + mem.words + mem.frequentPhrases(minCount: 1, limit: 30)
+        )
         request = req
         task = rec.recognitionTask(with: req) { [weak self] result, error in
             DispatchQueue.main.async {

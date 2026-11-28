@@ -192,6 +192,10 @@ final class SettingsModel: ObservableObject {
     @Published var liveChecks: Bool { didSet { s.liveChecks = liveChecks } }
     @Published var toneSuggestions: Bool { didSet { s.toneSuggestions = toneSuggestions } }
     @Published var polishDictation: Bool { didSet { s.polishDictation = polishDictation } }
+    @Published var autoGrammar: Bool { didSet { s.autoGrammar = autoGrammar } }
+    @Published var voiceMode: VoiceMode { didSet { s.voiceMode = voiceMode } }
+    @Published var voiceCorrections: [VoiceCorrection]
+    @Published var voiceMemory: VoiceMemory
     @Published var showTone: Bool { didSet { s.showTone = showTone } }
     @Published var theme: AppTheme { didSet { s.theme = theme } }
     @Published var boldKeys: Bool { didSet { s.boldKeys = boldKeys } }
@@ -218,6 +222,10 @@ final class SettingsModel: ObservableObject {
         liveChecks = s.liveChecks
         toneSuggestions = s.toneSuggestions
         polishDictation = s.polishDictation
+        autoGrammar = s.autoGrammar
+        voiceMode = s.voiceMode
+        voiceCorrections = s.voiceCorrections
+        voiceMemory = s.voiceMemory
         showTone = s.showTone
         theme = s.theme
         boldKeys = s.boldKeys
@@ -257,6 +265,17 @@ final class SettingsModel: ObservableObject {
         for i in offsets { s.removeWord(words[i]) }
         words = s.personalWords
     }
+    func addVoiceCorrection(from: String, to: String) {
+        s.addVoiceCorrection(VoiceCorrection(from: from, to: to))
+        voiceCorrections = s.voiceCorrections
+    }
+    func removeVoiceCorrections(at offsets: IndexSet) {
+        let drop = offsets.map { voiceCorrections[$0] }
+        for c in drop { s.removeVoiceCorrection(c) }
+        voiceCorrections = s.voiceCorrections
+    }
+    func reloadVoiceMemory() { voiceMemory = s.voiceMemory }
+    func clearVoiceMemory() { s.clearVoiceMemory(); voiceMemory = s.voiceMemory }
 }
 
 struct FieldRow<Content: View>: View {
@@ -277,6 +296,8 @@ struct FieldRow<Content: View>: View {
 struct SettingsView: View {
     @StateObject private var m = SettingsModel()
     @State private var newWord = ""
+    @State private var newHeard = ""
+    @State private var newMeant = ""
     @State private var testResult = ""
     @State private var testing = false
     @State private var models: [String] = []
@@ -338,7 +359,11 @@ struct SettingsView: View {
                     Toggle("Tone & rewrite suggestions", isOn: $m.toneSuggestions)
                     Toggle("Tone detector (“Sounds: friendly”)", isOn: $m.showTone)
                     Toggle("Polish voice typing (punctuation & capitals only, never changes your words)", isOn: $m.polishDictation)
-                    Text("Voice typing, key clicks and your AI key need Allow Full Access. If a change here doesn't reach the keyboard (free Apple ID sideloads can't share settings), hold the W badge on the keyboard to change it there.")
+                    Toggle("Auto Grammar (fixes a sentence after you end it, or after a short pause)", isOn: $m.autoGrammar)
+                    Picker("Voice Mode", selection: $m.voiceMode) {
+                        ForEach(VoiceMode.allCases) { Text($0.title).tag($0) }
+                    }
+                    Text("Clean English is the default output. Recognition prefers Nigerian English (en-NG) for the accent, then falls back to US English. Nigerian mode keeps your words and only adds light punctuation. Auto Grammar skips Pidgin. Voice typing, key clicks and your AI key need Allow Full Access. If a change here doesn't reach the keyboard (free Apple ID sideloads can't share settings), hold the W badge on the keyboard to change it there.")
                         .font(.footnote).foregroundColor(.secondary)
                 }
 
@@ -410,6 +435,62 @@ struct SettingsView: View {
                 } footer: {
                     Text("These words are never flagged and show up in predictions. Swipe left to delete.")
                 }
+
+                Section {
+                    HStack {
+                        TextField("Heard", text: $newHeard)
+                            .textInputAutocapitalization(.never).autocorrectionDisabled()
+                        Image(systemName: "arrow.right").foregroundColor(.secondary)
+                        TextField("Meant", text: $newMeant)
+                            .textInputAutocapitalization(.never).autocorrectionDisabled()
+                        Button("Add") {
+                            m.addVoiceCorrection(from: newHeard, to: newMeant)
+                            newHeard = ""; newMeant = ""
+                        }
+                        .disabled(newHeard.trimmingCharacters(in: .whitespaces).isEmpty || newMeant.trimmingCharacters(in: .whitespaces).isEmpty)
+                    }
+                    ForEach(m.voiceCorrections) { c in
+                        HStack {
+                            Text(c.from)
+                            Image(systemName: "arrow.right").foregroundColor(.secondary)
+                            Text(c.to).fontWeight(.semibold)
+                        }
+                    }
+                    .onDelete(perform: m.removeVoiceCorrections)
+                } header: {
+                    Text("My words")
+                } footer: {
+                    Text("Corrections for voice typing (for example “what in” → “wetin”). They’re used to repair transcripts and as recognition hints. Swipe left to delete.")
+                }
+
+                Section {
+                    if m.voiceMemory.isEmpty {
+                        Text("Nothing learned yet. After you insert voice text, WriteWise remembers words, frequent phrases, and edits you make in the next few seconds.")
+                            .foregroundColor(.secondary)
+                    } else {
+                        if !m.voiceMemory.frequentPhrases(minCount: 1, limit: 20).isEmpty {
+                            ForEach(m.voiceMemory.frequentPhrases(minCount: 1, limit: 20), id: \.self) { p in
+                                Text(p)
+                            }
+                        }
+                        if !m.voiceMemory.corrections.isEmpty {
+                            ForEach(m.voiceMemory.corrections) { c in
+                                HStack {
+                                    Text(c.from)
+                                    Image(systemName: "arrow.right").foregroundColor(.secondary)
+                                    Text(c.to).fontWeight(.semibold)
+                                }
+                            }
+                        }
+                    }
+                    Button("Clear My Voice", role: .destructive) { m.clearVoiceMemory() }
+                        .disabled(m.voiceMemory.isEmpty)
+                } header: {
+                    Text("My Voice")
+                } footer: {
+                    Text("Stored on this iPhone in the keyboard’s own container (and in the App Group when the app and keyboard can share). Used as recognition hints, repair examples, and style examples for AI. On a free Apple ID sideload the app may not see what the keyboard learned if the App Group isn’t available.")
+                }
+                .onAppear { m.reloadVoiceMemory() }
 
                 Section("About") {
                     LabeledContent("Version", value: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1.0")
