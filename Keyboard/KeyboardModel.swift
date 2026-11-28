@@ -2087,10 +2087,10 @@ final class KeyboardModel: KeyGridDelegate, EmojiPanelDelegate {
         showToast("Inserted text from WriteWise")
     }
 
-    /// New top-bar mic: open the app's Dictate tab (iOS won't give a third-party keyboard the system mic).
+    /// Fallback only, when in-keyboard voice typing can't start (no Full Access, or it failed).
+    /// The top-bar mic never calls this first — it stays inside the keyboard.
     func micHandoff() {
         gridFeedback()
-        if ui.panel == .dictation { finishDictation(); return }
         store.awaitingDictationAt = Date()
         store.awaitingDictationClip = UIPasteboard.general.string
         showToast("Opening WriteWise to dictate — come back and it will be inserted")

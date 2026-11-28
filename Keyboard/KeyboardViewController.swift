@@ -13,7 +13,7 @@ final class KeyboardViewController: UIInputViewController {
     /// Key rows height: follows Settings > Key size (Large by default).
     private(set) var gridHeight: CGFloat = KeySize.large.gridHeight
 
-    static let toolbarHeight: CGFloat = 40
+    static let toolbarHeight: CGFloat = 54
     static let promptHeight: CGFloat = 46
 
     override func viewDidLoad() {
@@ -23,7 +23,7 @@ final class KeyboardViewController: UIInputViewController {
         grid.delegate = model
         model.warmUp()                   // word lists, spell engines, regexes: loaded off the main thread now
 
-        topHost = UIHostingController(rootView: TopBarView(model: model, ui: model.ui))
+        topHost = UIHostingController(rootView: TopBarView(model: model, ui: model.ui, dict: model.dict))
         overlayHost = UIHostingController(rootView: OverlayView(model: model, ui: model.ui, dict: model.dict))
         for h in [topHost.view!, overlayHost.view!] {
             h.backgroundColor = .clear
@@ -93,7 +93,7 @@ final class KeyboardViewController: UIInputViewController {
         }
     }
 
-    /// Normal 224 / Large 240 / Extra large 260 pt of keys (+ the 40 pt suggestion bar).
+    /// Normal 224 / Large 240 / Extra large 260 pt of keys (+ the 54 pt suggestion bar).
     func setGridHeight(_ h: CGFloat) {
         guard isViewLoaded, gridHeightC != nil, h != gridHeight else { return }
         gridHeight = h
