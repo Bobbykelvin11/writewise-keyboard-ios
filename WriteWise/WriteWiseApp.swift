@@ -179,6 +179,7 @@ final class SettingsModel: ObservableObject {
     @Published var polishDictation: Bool { didSet { s.polishDictation = polishDictation } }
     @Published var showTone: Bool { didSet { s.showTone = showTone } }
     @Published var theme: AppTheme { didSet { s.theme = theme } }
+    @Published var boldKeys: Bool { didSet { s.boldKeys = boldKeys } }
     @Published var provider: AIProvider { didSet { s.provider = provider } }
     @Published var baseURL: String { didSet { s.baseURL = baseURL } }
     @Published var apiKey: String { didSet { s.apiKey = apiKey } }
@@ -197,6 +198,7 @@ final class SettingsModel: ObservableObject {
         polishDictation = s.polishDictation
         showTone = s.showTone
         theme = s.theme
+        boldKeys = s.boldKeys
         provider = s.provider
         baseURL = s.baseURL
         apiKey = s.apiKey
@@ -248,6 +250,7 @@ struct SettingsView: View {
                         ForEach(AppTheme.allCases) { Text($0.title).tag($0) }
                     }
                     .pickerStyle(.segmented)
+                    Toggle("Bold keys", isOn: $m.boldKeys)
                     Text("Light is the default. System follows your phone's dark mode.")
                         .font(.footnote).foregroundColor(.secondary)
                 }
