@@ -34,6 +34,9 @@ final class Dictator: ObservableObject {
         }
     }
 
+    private var acc = DictationAccumulator()
+    private var errorsInARow = 0
+
     private func begin() {
         guard let rec = recognizer, rec.isAvailable else {
             status = "Speech recognition isn't available right now."
@@ -43,39 +46,56 @@ final class Dictator: ObservableObject {
             let session = AVAudioSession.sharedInstance()
             try session.setCategory(.record, mode: .measurement, options: [.duckOthers])
             try session.setActive(true, options: .notifyOthersOnDeactivation)
-            let req = SFSpeechAudioBufferRecognitionRequest()
-            req.shouldReportPartialResults = true
             onDevice = rec.supportsOnDeviceRecognition
-            if onDevice { req.requiresOnDeviceRecognition = true }
-            req.addsPunctuation = true
-            committed = transcript.isEmpty ? "" : transcript + " "
+            acc.reset()
+            acc.partial(transcript)          // keep text from an earlier take
+            acc.endSegment()
             let input = engine.inputNode
             let fmt = input.outputFormat(forBus: 0)
             input.removeTap(onBus: 0)
             input.installTap(onBus: 0, bufferSize: 1024, format: fmt) { [weak self] buffer, _ in
-                req.append(buffer)
+                guard let self = self else { return }
+                self.request?.append(buffer)
                 let level = Dictator.rms(buffer)
-                DispatchQueue.main.async { self?.push(level) }
+                DispatchQueue.main.async { self.push(level) }
             }
             engine.prepare()
             try engine.start()
-            request = req
             isRecording = true
+            errorsInARow = 0
             status = onDevice ? "Listening (on-device)…" : "Listening…"
-            task = rec.recognitionTask(with: req) { [weak self] result, error in
-                DispatchQueue.main.async {
-                    guard let self = self else { return }
-                    if let r = result, self.isRecording {
-                        self.transcript = self.committed + r.bestTranscription.formattedString
-                    }
-                    if error != nil || (result?.isFinal ?? false) {
-                        if self.isRecording { self.stop() }
-                    }
-                }
-            }
+            startTask()
         } catch {
             status = "Couldn't start the microphone: \(error.localizedDescription)"
             stop()
+        }
+    }
+
+    /// New recognition segment. Pauses, isFinal and errors only start a new segment;
+    /// the text stays (accumulated) until you tap stop.
+    private func startTask() {
+        guard let rec = recognizer, isRecording else { return }
+        let req = SFSpeechAudioBufferRecognitionRequest()
+        req.shouldReportPartialResults = true
+        if rec.supportsOnDeviceRecognition { req.requiresOnDeviceRecognition = true }
+        req.addsPunctuation = true
+        request = req
+        task = rec.recognitionTask(with: req) { [weak self] result, error in
+            DispatchQueue.main.async {
+                guard let self = self, self.request === req, self.isRecording else { return }
+                if let r = result {
+                    self.errorsInARow = 0
+                    self.acc.partial(r.bestTranscription.formattedString)
+                    self.transcript = self.acc.text
+                }
+                if error != nil || (result?.isFinal ?? false) {
+                    self.acc.endSegment()
+                    self.transcript = self.acc.text
+                    if error != nil { self.errorsInARow += 1 }
+                    guard self.errorsInARow < 30 else { self.stop(); return }
+                    DispatchQueue.main.asyncAfter(deadline: .now() + (self.errorsInARow > 3 ? 0.5 : 0)) { self.startTask() }
+                }
+            }
         }
     }
 

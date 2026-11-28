@@ -16,6 +16,12 @@ tone rewrites, AI writing and voice dictation. Independent project, not affiliat
 - Voice typing inside the keyboard (Full Access): iOS blocks AVAudioEngine in keyboard extensions (error 561145187), so audio is captured by WebKit (`getUserMedia` in a 1×1 hidden web view) as 16 kHz PCM and fed to Apple Speech (on-device when supported), with a WAV-file fallback, step-by-step error details and a Mic diagnostics screen in Setup.
 - AI backends: Apple Foundation Models (on-device) or any OpenAI-compatible API (Groq, OpenRouter, OpenAI, Ollama, LM Studio presets).
 
+- Voice typing never loses words: pauses, recognizer restarts and errors only start a new segment (`Shared/DictationAccumulator.swift`, unit-tested with `swift test`); the text stays until Done.
+- iOS key metrics (44 pt keys, 6 pt / 11 pt gaps, 5 pt corners), letters commit on touch-up with the balloon following your finger, bold labels.
+
+## Tests
+`swift test` runs the dictation accumulator tests (also run in CI before the IPA build).
+
 ## Build
 Push to `main` or run the workflow manually; download the `WriteWise-ipa` artifact.
 
