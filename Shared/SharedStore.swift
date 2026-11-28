@@ -14,6 +14,19 @@ enum AIProvider: String, CaseIterable, Identifiable {
     }
 }
 
+/// Keyboard look. Light is the default (the "lighter" keyboard).
+enum AppTheme: String, CaseIterable, Identifiable {
+    case system, light, dark
+    var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .system: return "System"
+        case .light: return "Light"
+        case .dark: return "Dark"
+        }
+    }
+}
+
 struct AIPreset: Identifiable, Hashable {
     let id: String
     let name: String
@@ -74,6 +87,21 @@ final class SharedStore {
     var toneSuggestions: Bool { get { bool("toneSuggestions", true) } set { defaults.set(newValue, forKey: "toneSuggestions") } }
     var polishDictation: Bool { get { bool("polishDictation", true) } set { defaults.set(newValue, forKey: "polishDictation") } }
     var showTone: Bool { get { bool("showTone", true) } set { defaults.set(newValue, forKey: "showTone") } }
+
+    var theme: AppTheme {
+        get { AppTheme(rawValue: string("theme", AppTheme.light.rawValue)) ?? .light }
+        set { defaults.set(newValue.rawValue, forKey: "theme") }
+    }
+
+    // MARK: Keyboard diagnostics (written by the keyboard, read by the app's Mic diagnostics
+    // screen; only visible across both when the App Group is shared)
+    func recordKeyboardStatus(fullAccess: Bool) {
+        defaults.set(fullAccess, forKey: "kbFullAccess")
+        defaults.set(Date().timeIntervalSince1970, forKey: "kbSeenAt")
+    }
+    var keyboardFullAccess: Bool? { defaults.object(forKey: "kbFullAccess") == nil ? nil : defaults.bool(forKey: "kbFullAccess") }
+    var keyboardSeenAt: Date? { let v = defaults.double(forKey: "kbSeenAt"); return v > 0 ? Date(timeIntervalSince1970: v) : nil }
+    var keyboardMicLog: String { get { string("kbMicLog") } set { defaults.set(newValue, forKey: "kbMicLog") } }
 
     var provider: AIProvider {
         get {

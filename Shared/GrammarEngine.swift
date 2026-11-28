@@ -332,24 +332,97 @@ final class GrammarEngine {
 
     // MARK: Autocorrect & predictions
 
-    func autocorrection(for word: String) -> String? {
+    /// Last whitespace-delimited token (used to skip URLs, emails, numbers, @handles).
+    static func trailingToken(_ s: String) -> String {
+        String(s.reversed().prefix(while: { !$0.isWhitespace }).reversed())
+    }
+
+    static let neighbours: [Character: String] = [
+        "q": "wa", "w": "qeas", "e": "wrds", "r": "etdf", "t": "ryfg", "y": "tugh", "u": "yihj", "i": "uojk", "o": "ipkl", "p": "ol",
+        "a": "qwsz", "s": "awedxz", "d": "serfcx", "f": "drtgvc", "g": "ftyhbv", "h": "gyujnb", "j": "huikmn", "k": "jiolm", "l": "kop",
+        "z": "asx", "x": "zsdc", "c": "xdfv", "v": "cfgb", "b": "vghn", "n": "bhjm", "m": "njk",
+    ]
+
+    /// Optimal-string-alignment distance (counts a swap of two letters as one edit).
+    static func damerau(_ a: String, _ b: String) -> Int {
+        let x = Array(a), y = Array(b)
+        if x.isEmpty { return y.count }
+        if y.isEmpty { return x.count }
+        var d = Array(repeating: Array(repeating: 0, count: y.count + 1), count: x.count + 1)
+        for i in 0...x.count { d[i][0] = i }
+        for j in 0...y.count { d[0][j] = j }
+        for i in 1...x.count {
+            for j in 1...y.count {
+                let cost = x[i - 1] == y[j - 1] ? 0 : 1
+                d[i][j] = min(d[i - 1][j] + 1, d[i][j - 1] + 1, d[i - 1][j - 1] + cost)
+                if i > 1 && j > 1 && x[i - 1] == y[j - 2] && x[i - 2] == y[j - 1] {
+                    d[i][j] = min(d[i][j], d[i - 2][j - 2] + 1)
+                }
+            }
+        }
+        return d[x.count][y.count]
+    }
+
+    private static let alphabet = Array("abcdefghijklmnopqrstuvwxyz")
+
+    /// All strings one edit away (delete, swap, replace, insert).
+    static func edits1(_ w: String) -> [(String, Bool)] {
+        let c = Array(w)
+        var out: [(String, Bool)] = []   // (candidate, isAdjacentKeyReplace)
+        for i in 0..<c.count {
+            var d = c; d.remove(at: i); out.append((String(d), false))
+            if i + 1 < c.count { var t = c; t.swapAt(i, i + 1); out.append((String(t), true)) }
+            for a in alphabet where a != c[i] {
+                var r = c; r[i] = a
+                out.append((String(r), neighbours[c[i]]?.contains(a) ?? false))
+            }
+        }
+        for i in 0...c.count {
+            for a in alphabet { var n = c; n.insert(a, at: i); out.append((String(n), false)) }
+        }
+        return out
+    }
+
+    /// Automatic correction for the word just finished, or nil to leave it alone.
+    func autocorrection(for word: String, sentenceStart: Bool = false) -> String? {
         guard !word.isEmpty else { return nil }
         let lower = word.lowercased()
         if word == "i" { return "I" }
         if SharedStore.shared.isPersonal(word) { return nil }
         if let c = GrammarEngine.contractions[lower] { return GrammarEngine.matchCase(c, like: word) }
         if let t = GrammarEngine.typos[lower], t != lower { return GrammarEngine.matchCase(t, like: word) }
-        guard word.count >= 3, word.allSatisfy({ $0.isLetter }), let f = word.first, f.isLowercase else { return nil }
+        guard word.count >= 3, word.allSatisfy({ $0.isLetter && $0.isASCII }) else { return nil }
+        if word == word.uppercased() { return nil }                                   // acronyms
+        if let f = word.first, f.isUppercase, !sentenceStart { return nil }            // names
+        if word.dropFirst().contains(where: { $0.isUppercase }) { return nil }         // iPhone, McDonald
+        let lex = Lexicon.shared
+        lex.ensureLoaded()
+        if let r = lex.rank(lower), r < 22000 { return nil }                           // common word or slang
         let ns = word as NSString
         let full = NSRange(location: 0, length: ns.length)
-        let r = checker.rangeOfMisspelledWord(in: word, range: full, startingAt: 0, wrap: false, language: language)
-        guard r.location != NSNotFound else { return nil }
-        guard let g = checker.guesses(forWordRange: full, in: word, language: language)?.first,
-              !g.contains(" "),
-              g.lowercased().first == lower.first else { return nil }
-        let limit = word.count > 6 ? 2 : 1
-        guard GrammarEngine.editDistance(lower, g.lowercased()) <= limit else { return nil }
-        return GrammarEngine.matchCase(g, like: word)
+        let miss = checker.rangeOfMisspelledWord(in: word, range: full, startingAt: 0, wrap: false, language: language)
+        guard miss.location != NSNotFound else { return nil }
+
+        var best: (word: String, score: Int)?
+        func consider(_ cand: String, distance: Int, adjacent: Bool) {
+            let rank = lex.rank(cand) ?? 40_000
+            var score = distance * 50_000 + rank
+            if adjacent { score -= 6_000 }
+            if cand.first == lower.first { score -= 2_000 }
+            if best == nil || score < best!.score { best = (cand, score) }
+        }
+        for (cand, adj) in GrammarEngine.edits1(lower) where lex.rank(cand) != nil {
+            consider(cand, distance: 1, adjacent: adj)
+        }
+        let limit = word.count >= 6 ? 2 : 1
+        for g in (checker.guesses(forWordRange: full, in: word, language: language) ?? []).prefix(6) {
+            let gl = g.lowercased()
+            guard !gl.contains(" "), gl.allSatisfy({ $0.isLetter || $0 == "'" }) else { continue }
+            let d = GrammarEngine.damerau(lower, gl)
+            if d <= limit { consider(gl, distance: d, adjacent: false) }
+        }
+        guard let b = best, b.word != lower else { return nil }
+        return GrammarEngine.matchCase(b.word, like: word)
     }
 
     func predictions(context: String) -> [String] {
@@ -359,7 +432,7 @@ final class GrammarEngine {
             var out: [String] = []
             let lower = partial.lowercased()
             for p in personal where p.lowercased().hasPrefix(lower) && p.lowercased() != lower { out.append(p) }
-            if let ac = autocorrection(for: partial), ac != partial { out.append(ac) }
+            if let ac = autocorrection(for: partial, sentenceStart: GrammarEngine.isSentenceStart(String(context.dropLast(partial.count)))), ac != partial { out.append(ac) }
             let ns = partial as NSString
             let comps = checker.completions(forPartialWordRange: NSRange(location: 0, length: ns.length), in: partial, language: language) ?? []
             for c in comps where c.lowercased() != lower {
@@ -376,4 +449,32 @@ final class GrammarEngine {
         if let p = prev2.last, let n = GrammarEngine.nextWords[p] { return n }
         return ["the", "and", "to"]
     }
+}
+
+
+/// Compact English frequency list (rank 0 = most common), bundled as words_en.txt.
+/// Word list derived from hermitdave/FrequencyWords (OpenSubtitles 2018).
+final class Lexicon {
+    static let shared = Lexicon()
+    private let lock = NSLock()
+    private var loaded = false
+    private var ranks: [String: Int] = [:]
+
+    func ensureLoaded() {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !loaded else { return }
+        loaded = true
+        guard let url = Bundle.main.url(forResource: "words_en", withExtension: "txt"),
+              let text = try? String(contentsOf: url, encoding: .utf8) else { return }
+        var dict: [String: Int] = [:]
+        dict.reserveCapacity(30_000)
+        var i = 0
+        text.enumerateLines { line, _ in
+            if !line.isEmpty && dict[line] == nil { dict[line] = i; i += 1 }
+        }
+        ranks = dict
+    }
+
+    func rank(_ w: String) -> Int? { ranks[w] }
 }
