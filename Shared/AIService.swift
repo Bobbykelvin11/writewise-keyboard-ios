@@ -215,10 +215,10 @@ enum AIService {
 
 
     /// Same engines as `run`, but streams the growing text to `update` on the main queue when the on-device model can stream.
-    static func runStreaming(_ action: WriteAction, text: String, prompt: String = "", allowNetwork: Bool,
+    static func runStreaming(_ action: WriteAction, text: String, prompt: String = "", allowNetwork: Bool, long: Bool = false,
                              update: @escaping (String, String) -> Void) async throws -> AIOutput {
         let s = SharedStore.shared
-        let (system, user) = buildPrompt(action, text: text, prompt: prompt, language: s.translateLanguage, long: false)
+        let (system, user) = buildPrompt(action, text: text, prompt: prompt, language: s.translateLanguage, long: long)
         if (s.provider == .auto || s.provider == .onDevice) && onDeviceAvailable {
             #if canImport(FoundationModels)
             if #available(iOS 26.0, *) {
@@ -242,7 +242,7 @@ enum AIService {
             }
             #endif
         }
-        let out = try await run(action, text: text, prompt: prompt, allowNetwork: allowNetwork)
+        let out = try await run(action, text: text, prompt: prompt, allowNetwork: allowNetwork, long: long)
         DispatchQueue.main.async { update(out.text, out.engine) }
         return out
     }

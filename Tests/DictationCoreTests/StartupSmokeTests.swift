@@ -38,10 +38,19 @@ final class StartupSmokeTests: XCTestCase {
 
 final class SparkleJobTests: XCTestCase {
     func testPicksTheJob() {
-        let long = String(repeating: "This is a long pasted article sentence about many things. ", count: 12)
-        XCTAssertEqual(SparkleJob.pick(long, typedByUser: true), .summarize)
+        let article = String(repeating: "This is a long pasted article sentence about many things in the news today. ", count: 20)
+        XCTAssertEqual(SparkleJob.pick(article, typedByUser: false), .summarize)
         XCTAssertEqual(SparkleJob.pick("Hey, are you coming to the party tonight?", typedByUser: false), .reply)
-        XCTAssertEqual(SparkleJob.pick("i cant come tomorow sorry", typedByUser: true), .fixAndImprove)
-        XCTAssertEqual(SparkleJob.pick("Quarterly numbers attached.", typedByUser: false), .improve)
+        XCTAssertEqual(SparkleJob.pick("i dont no if i can come tomorow sha", typedByUser: true), .rewriteDetailed)
+        XCTAssertEqual(SparkleJob.pick("Running late, see you soon.", typedByUser: true), .expand)
+    }
+
+    func testRetapsCycleDifferentJobs() {
+        let a = SparkleJob.cycle(first: .expand, round: 1)
+        let b = SparkleJob.cycle(first: .expand, round: 2)
+        let c = SparkleJob.cycle(first: .expand, round: 3)
+        XCTAssertEqual(SparkleJob.cycle(first: .expand, round: 0), .expand)
+        XCTAssertEqual(Set([a, b, c]).count, 3)
+        XCTAssertTrue(SparkleJob.reply.instructions(variation: 2).contains("version 3"))
     }
 }
