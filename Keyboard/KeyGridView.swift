@@ -73,11 +73,15 @@ final class KeyCapView: UIView {
 
     required init?(coder: NSCoder) { fatalError() }
 
+    private var shadowSize = CGSize.zero
     override func layoutSubviews() {
         super.layoutSubviews()
         label.frame = bounds.insetBy(dx: 2, dy: 0)
         icon.frame = bounds
-        layer.shadowPath = UIBezierPath(roundedRect: bounds, cornerRadius: KeyCapView.radius).cgPath
+        if bounds.size != shadowSize {              // only rebuilt when the key's size changes
+            shadowSize = bounds.size
+            layer.shadowPath = UIBezierPath(roundedRect: bounds, cornerRadius: KeyCapView.radius).cgPath
+        }
     }
 }
 
@@ -189,10 +193,11 @@ final class KeyGridView: UIView, UIInputViewAudioFeedback {
         var relabel = false
         if let p = page, p != self.page { self.page = p; rebuild = true }
         if let g = showGlobe, g != self.showGlobe { self.showGlobe = g; rebuild = true }
-        if let s = shift, s != self.shift { self.shift = s; relabel = true }
+        var shiftOnly = false
+        if let s = shift, s != self.shift { self.shift = s; shiftOnly = true }
         if let r = returnTitle, r != self.returnTitle { self.returnTitle = r; relabel = true }
         if let a = returnAccent, a != self.returnAccent { self.returnAccent = a; relabel = true }
-        if rebuild { builtFor = nil; setNeedsLayout() } else if relabel { updateLabels() }
+        if rebuild { builtFor = nil; setNeedsLayout() } else if relabel { updateLabels() } else if shiftOnly { updateShiftLabels() }
     }
 
     func apply(theme: KeyTheme) {
@@ -332,6 +337,37 @@ final class KeyGridView: UIView, UIInputViewAudioFeedback {
         (page == .letters && uppercaseLabels) ? s.uppercased() : display(s)
     }
 
+    /// SF Symbols are looked up once per (name, size, weight), not on every relabel.
+    private var symbolCache: [String: UIImage] = [:]
+    private func symbol(_ name: String, _ size: CGFloat) -> UIImage? {
+        let key = "\(name)|\(size)|\(boldKeys)"
+        if let i = symbolCache[key] { return i }
+        let i = UIImage(systemName: name, withConfiguration: UIImage.SymbolConfiguration(pointSize: size, weight: symbolWeight))
+        if let i = i { symbolCache[key] = i }
+        return i
+    }
+
+    /// Shift changed (first letter of every sentence): only the shift key and, when key caps
+    /// follow the shift, the letter labels change. Same result as updateLabels(), less work.
+    private func updateShiftLabels() {
+        for k in keys {
+            switch k.kind {
+            case .char(let s):
+                guard page == .letters, !uppercaseLabels else { continue }
+                let t = capLabel(s)
+                if k.label.text != t { k.label.text = t }
+            case .shift:
+                k.backgroundColor = k.isSpecial ? theme.special : theme.key
+                k.icon.tintColor = theme.text
+                let name = shift == .off ? "shift" : (shift == .on ? "shift.fill" : "capslock.fill")
+                k.icon.image = symbol(name, 18)
+                if shift != .off { k.backgroundColor = theme.key; k.icon.tintColor = theme.accent }
+            default:
+                continue
+            }
+        }
+    }
+
     func updateLabels() {
         bubbleLabel.font = .systemFont(ofSize: 34, weight: letterWeight)
         for k in keys {
@@ -352,10 +388,10 @@ final class KeyGridView: UIView, UIInputViewAudioFeedback {
                 k.alpha = trackpadOn ? 0.15 : 1
             case .shift:
                 let name = shift == .off ? "shift" : (shift == .on ? "shift.fill" : "capslock.fill")
-                k.icon.image = UIImage(systemName: name, withConfiguration: UIImage.SymbolConfiguration(pointSize: 18, weight: symbolWeight))
+                k.icon.image = symbol(name, 18)
                 if shift != .off { k.backgroundColor = theme.key; k.icon.tintColor = theme.accent }
             case .delete:
-                k.icon.image = UIImage(systemName: "delete.left", withConfiguration: UIImage.SymbolConfiguration(pointSize: 18, weight: symbolWeight))
+                k.icon.image = symbol("delete.left", 18)
             case .page:
                 k.label.text = page == .letters ? "123" : "ABC"
                 k.label.font = .systemFont(ofSize: 16, weight: specialWeight)
@@ -363,9 +399,9 @@ final class KeyGridView: UIView, UIInputViewAudioFeedback {
                 k.label.text = page == .numbers ? "#+=" : "123"
                 k.label.font = .systemFont(ofSize: 16, weight: specialWeight)
             case .globe:
-                k.icon.image = UIImage(systemName: "globe", withConfiguration: UIImage.SymbolConfiguration(pointSize: 18, weight: symbolWeight))
+                k.icon.image = symbol("globe", 18)
             case .emoji:
-                k.icon.image = UIImage(systemName: "face.smiling", withConfiguration: UIImage.SymbolConfiguration(pointSize: 20, weight: symbolWeight))
+                k.icon.image = symbol("face.smiling", 20)
             case .space:
                 k.label.text = trackpadOn ? "" : "space"
                 k.label.font = .systemFont(ofSize: 16, weight: specialWeight)
@@ -374,7 +410,7 @@ final class KeyGridView: UIView, UIInputViewAudioFeedback {
                     k.label.text = returnTitle
                     k.label.font = .systemFont(ofSize: 16, weight: .semibold)
                 } else {
-                    k.icon.image = UIImage(systemName: "return.left", withConfiguration: UIImage.SymbolConfiguration(pointSize: 18, weight: symbolWeight))
+                    k.icon.image = symbol("return.left", 18)
                 }
                 // green return key (white label/icon) in every field
                 k.backgroundColor = theme.accent
@@ -422,11 +458,16 @@ final class KeyGridView: UIView, UIInputViewAudioFeedback {
         bubbleLabel.frame = CGRect(x: 0, y: 2, width: w, height: top)
         bubbleLabel.text = text
         // explicit shadow path: no offscreen shadow pass, so the balloon never drops a frame
-        bubble.layer.shadowPath = UIBezierPath(roundedRect: bubble.bounds, cornerRadius: 9).cgPath
+        // (built once per bubble size, not on every key)
+        if bubble.bounds.size != bubbleShadowSize {
+            bubbleShadowSize = bubble.bounds.size
+            bubble.layer.shadowPath = UIBezierPath(roundedRect: bubble.bounds, cornerRadius: 9).cgPath
+        }
         bubble.isHidden = false
         bringSubviewToFront(bubble)
     }
 
+    private var bubbleShadowSize = CGSize.zero
     private func hideBubble() { bubble.isHidden = true }
 
     private func showAccents(for k: KeyCapView, options: [String]) {
@@ -501,21 +542,31 @@ final class KeyGridView: UIView, UIInputViewAudioFeedback {
             let k = keys[i]
             let t0 = CACurrentMediaTime()
             let sp = KeyGridView.signposter.beginInterval("key")
-            releaseHeldLetters()
             var info = TouchInfo(key: k, start: p, lastX: p.x)
+            // Typing keys: the text goes in FIRST, before any haptic, highlight or pop-up work.
+            var typed: String?
+            switch k.kind {
+            case .char(let s):
+                let text = display(s)
+                typed = text
+                delegate?.gridInsert(text)           // instant: typed on touch-down
+            case .delete:
+                delegate?.gridDelete()
+            default:
+                break
+            }
+            releaseHeldLetters()
             delegate?.gridFeedback()                // one prepared light haptic, on touch-down
             setPressed(k, true)
             switch k.kind {
             case .char(let s):
-                let text = display(s)
+                let text = typed ?? display(s)
                 info.upper = text != s
                 showBubble(for: k, text: text)
-                delegate?.gridInsert(text)           // instant: typed on touch-down
                 info.longPressTimer = accentTimer(for: t, key: k, char: s)
             case .shift:
                 delegate?.gridShift()
             case .delete:
-                delegate?.gridDelete()
                 startRepeat()
             case .page:
                 delegate?.gridPageToggle()

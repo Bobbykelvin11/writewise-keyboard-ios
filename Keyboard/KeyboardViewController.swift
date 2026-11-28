@@ -21,6 +21,7 @@ final class KeyboardViewController: UIInputViewController {
         model.controller = self
         model.grid = grid
         grid.delegate = model
+        model.warmUp()                   // word lists, spell engines, regexes: loaded off the main thread now
 
         topHost = UIHostingController(rootView: TopBarView(model: model, ui: model.ui))
         overlayHost = UIHostingController(rootView: OverlayView(model: model, ui: model.ui, dict: model.dict))
@@ -132,6 +133,18 @@ final class KeyboardViewController: UIInputViewController {
         super.viewWillAppear(animated)
         model.willAppear()
         model.checkPendingDictation()
+    }
+
+    override func viewDidAppear(_ animated: Bool) {
+        super.viewDidAppear(animated)
+        // iOS's screen-edge gestures hold back touches near the edges (q, a, p, l, shift, delete,
+        // bottom row) for a moment; keys must land on touch-down, so don't let them delay touches.
+        var v: UIView? = view
+        while let cur = v {
+            cur.gestureRecognizers?.forEach { $0.delaysTouchesBegan = false }
+            v = cur.superview
+        }
+        view.window?.gestureRecognizers?.forEach { $0.delaysTouchesBegan = false }
     }
 
     override func viewWillDisappear(_ animated: Bool) {
