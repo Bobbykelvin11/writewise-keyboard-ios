@@ -143,7 +143,7 @@ final class WebAudioCapture: NSObject {
       try {
         try { if (audioSession) audioSession.type = 'play-and-record'; } catch (_) {}
         stream = await navigator.mediaDevices.getUserMedia({
-          audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+          audio: { channelCount: 1, sampleRate: { ideal: 48000 }, echoCancellation: true, noiseSuppression: true, autoGainControl: true },
         });
         if (stopping) { stream.getTracks().forEach(track => track.stop()); return; }
         const track = stream.getAudioTracks()[0];

@@ -199,6 +199,125 @@ enum AIService {
         throw AIError.needsAI("“\(action.title)” needs Apple Intelligence (iOS 26) or an AI key. Add a free key in the WriteWise app > Settings > AI.")
     }
 
+    // MARK: Voice typing polish (punctuation/capitalization only)
+
+    /// AI polish that is only accepted if every word is unchanged and in order; otherwise the
+    /// rule-based, word-preserving polish is used.
+    static func polishDictation(_ raw: String, allowNetwork: Bool) async -> String {
+        let rules = DictationPolish.polish(raw)
+        let system = "You fix dictated text. Fix punctuation and capitalization only, do not change words. Do not add, remove, reorder or replace any word (you may drop only the fillers um and uh). Output only the corrected text."
+        let user = "Text:\n\"\"\"\n\(raw)\n\"\"\""
+        var candidate: String?
+        if onDeviceAvailable { candidate = try? await runOnDevice(system: system, user: user) }
+        if candidate == nil, allowNetwork, SharedStore.shared.hasCustomEndpoint, SharedStore.shared.provider != .offline {
+            candidate = try? await runCustom(system: system, user: user)
+        }
+        if let c = candidate.map(clean), !c.isEmpty, DictationPolish.sameWords(raw, c) { return c }
+        return rules
+    }
+
+    // MARK: AI Reply (three options)
+
+    static let replyStyles: [(id: String, title: String, icon: String)] = [
+        ("friendly", "Friendly", "face.smiling"),
+        ("short", "Short", "bolt.fill"),
+        ("professional", "Professional", "briefcase.fill"),
+    ]
+
+    static func replyPrompt(_ message: String) -> String {
+        "You write replies for the person using a phone keyboard. Below is a message they received.\n"
+        + "Write exactly three different replies they could send back, in first person, in the same language as the message.\n"
+        + "Reply directly to what the message says or asks. No quotes, no emojis unless the message uses them, no explanations.\n"
+        + "Use exactly this format, one line each:\n"
+        + "Friendly: <a warm, natural reply, 1-2 sentences>\n"
+        + "Short: <a very short reply, under 10 words>\n"
+        + "Professional: <a polite, professional reply, 1-2 sentences>\n\n"
+        + "Message:\n\"\"\"\n\(message)\n\"\"\""
+    }
+
+    /// Parses "Friendly: …\nShort: …\nProfessional: …" (also while it's still streaming).
+    static func parseReplies(_ raw: String) -> [String: String] {
+        var out: [String: String] = [:]
+        var current: String?
+        for line in raw.components(separatedBy: .newlines) {
+            var l = line.trimmingCharacters(in: .whitespaces).replacingOccurrences(of: "**", with: "")
+            if l.hasPrefix("- ") { l.removeFirst(2) }
+            let lower = l.lowercased()
+            var matched = false
+            for s in replyStyles where lower.hasPrefix(s.id + ":") {
+                let body = l.split(separator: ":", maxSplits: 1).dropFirst().first.map(String.init) ?? ""
+                out[s.id] = clean(body)
+                current = s.id
+                matched = true
+                break
+            }
+            if !matched, let c = current, !l.isEmpty { out[c] = clean((out[c] ?? "") + " " + l) }
+        }
+        return out
+    }
+
+    static func templateReplies(_ message: String) -> [String: String] {
+        let m = message.lowercased()
+        if m.contains("thank") {
+            return ["friendly": "You're so welcome! Happy to help anytime.",
+                    "short": "Anytime!",
+                    "professional": "You're welcome. Please let me know if you need anything else."]
+        }
+        if m.contains("?") {
+            return ["friendly": "Good question! Let me check and I'll get back to you soon.",
+                    "short": "Let me check and get back to you.",
+                    "professional": "Thank you for asking. I'll look into it and get back to you shortly."]
+        }
+        return ["friendly": "Thanks so much for letting me know! Sounds good to me.",
+                "short": "Sounds good, thanks!",
+                "professional": "Thank you for the update. I'll follow up shortly."]
+    }
+
+    /// Streams three reply options; `update` runs on the main queue with the latest texts + engine name.
+    /// Order: Apple on-device model (streaming) -> your API -> templates.
+    static func generateReplies(to message: String, allowNetwork: Bool,
+                                update: @escaping ([String: String], String) -> Void) async {
+        let s = SharedStore.shared
+        let prompt = replyPrompt(message)
+        if (s.provider == .auto || s.provider == .onDevice) && onDeviceAvailable {
+            #if canImport(FoundationModels)
+            if #available(iOS 26.0, *) {
+                do {
+                    let session = LanguageModelSession(instructions: "You write short message replies. Follow the output format exactly.")
+                    var last = ""
+                    var shown = 0
+                    for try await snapshot in session.streamResponse(to: prompt) {
+                        last = snapshot.content
+                        if last.count - shown < 8 { continue }      // coalesce tiny chunks
+                        shown = last.count
+                        let parsed = parseReplies(last)
+                        DispatchQueue.main.async { update(parsed, "Apple on-device AI") }
+                    }
+                    let final = parseReplies(last)
+                    if !final.isEmpty {
+                        DispatchQueue.main.async { update(final, "Apple on-device AI") }
+                        if final.count == 3 { return }
+                    }
+                } catch {
+                    // fall through to the next engine
+                }
+            }
+            #endif
+        }
+        if s.provider != .offline && s.hasCustomEndpoint && allowNetwork {
+            if let raw = try? await runCustom(system: "Follow the output format exactly.", user: prompt) {
+                let p = parseReplies(raw)
+                if !p.isEmpty {
+                    let engine = "Your API · " + (s.model.isEmpty ? "default" : s.model)
+                    DispatchQueue.main.async { update(p, engine) }
+                    if p.count == 3 { return }
+                }
+            }
+        }
+        let t = templateReplies(message)
+        DispatchQueue.main.async { update(t, "Quick replies (no AI available)") }
+    }
+
     static func runOnDevice(system: String, user: String) async throws -> String {
         #if canImport(FoundationModels)
         if #available(iOS 26.0, *) {

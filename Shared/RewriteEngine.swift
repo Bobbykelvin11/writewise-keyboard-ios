@@ -152,12 +152,8 @@ enum RewriteEngine {
 
     // MARK: Actions
 
-    static func polishDictation(_ s: String) -> String {
-        var t = normalizeQuotes(s)
-        t = replace(t, fillers)
-        t = GrammarEngine.shared.fixAll(tidy(t), endPunctuation: true)
-        return ensureEndPunctuation(tidy(t))
-    }
+    /// Voice typing clean-up: capitalization, punctuation spacing, um/uh only. Never changes words.
+    static func polishDictation(_ s: String) -> String { DictationPolish.polish(s) }
 
     static func fixGrammar(_ s: String) -> String {
         ensureEndPunctuation(tidy(GrammarEngine.shared.fixAll(normalizeQuotes(s), endPunctuation: true)))

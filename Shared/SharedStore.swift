@@ -102,6 +102,7 @@ final class SharedStore {
     }
     var keyboardFullAccess: Bool? { defaults.object(forKey: "kbFullAccess") == nil ? nil : defaults.bool(forKey: "kbFullAccess") }
     var keyboardSeenAt: Date? { let v = defaults.double(forKey: "kbSeenAt"); return v > 0 ? Date(timeIntervalSince1970: v) : nil }
+    var keyLatency: String { get { string("kbKeyLatency") } set { defaults.set(newValue, forKey: "kbKeyLatency") } }
     var keyboardMicLog: String { get { string("kbMicLog") } set { defaults.set(newValue, forKey: "kbMicLog") } }
 
     var provider: AIProvider {
