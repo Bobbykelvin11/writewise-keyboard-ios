@@ -93,6 +93,18 @@ struct SetupView: View {
                     }
                     .padding(.vertical, 6)
                 }
+                Section("In-app Features") {
+                    NavigationLink { AskAIChatView() } label: {
+                        InAppFeatureCard(title: "Ask AI", subtitle: "Ask something to WriteWise", icon: "note.text", colors: InAppFeatureCard.green)
+                    }
+                    .listRowInsets(EdgeInsets(top: 6, leading: 0, bottom: 6, trailing: 0))
+                    .listRowBackground(Color.clear)
+                    NavigationLink { EmailWriterView() } label: {
+                        InAppFeatureCard(title: "Email Writer", subtitle: "Write me an Email", icon: "envelope.fill", colors: InAppFeatureCard.blue)
+                    }
+                    .listRowInsets(EdgeInsets(top: 6, leading: 0, bottom: 6, trailing: 0))
+                    .listRowBackground(Color.clear)
+                }
                 Section("Turn it on (1 minute)") {
                     StepRow(n: 1, text: "Open Settings > General > Keyboard > Keyboards.")
                     StepRow(n: 2, text: "Tap Add New Keyboard… and choose WriteWise.")
@@ -294,6 +306,18 @@ struct SettingsView: View {
                     Text("AI Reply styles (pick up to 4)")
                 } footer: {
                     Text("Replies are written as you, match the length and energy of the message, and remember the conversation (kept only on this iPhone; clear it from the reply panel). You can also tap the styles right in the keyboard.")
+                }
+                Section {
+                    NavigationLink { FeatureOrderScreen() } label: {
+                        Label("Feature Order", systemImage: "line.3.horizontal")
+                    }
+                    NavigationLink { TextPrefsScreen() } label: {
+                        Label("Text Preferences", systemImage: "slider.horizontal.3")
+                    }
+                } header: {
+                    Text("AI tools")
+                } footer: {
+                    Text("Drag to set the order of Reply, Tone Changer, Continue Text, Check Grammar, Ask AI, Translate, Paraphrase and Find Synonyms in the keyboard's AI panel. Also in the keyboard: hold the W badge > Feature Order.")
                 }
                 ForEach(Array(Pref.groups.enumerated()), id: \.offset) { gi, group in
                     Section {
