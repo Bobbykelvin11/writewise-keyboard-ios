@@ -28,6 +28,19 @@ struct PrefixIndex {
         return i < words.count && words[i].hasPrefix(p)
     }
 
+    /// The most common word that starts with `p` and is longer than it (for completions).
+    func bestCompletion(_ p: String, limit: Int = 4000) -> (word: String, rank: Int)? {
+        var i = lowerBound(p)
+        var best: (word: String, rank: Int)?
+        var seen = 0
+        while i < words.count, words[i].hasPrefix(p), seen < limit {
+            if words[i].count > p.count, best == nil || ranks[i] < best!.rank { best = (words[i], ranks[i]) }
+            i += 1
+            seen += 1
+        }
+        return best
+    }
+
     /// Best (lowest) frequency rank of any word starting with `p` (including `p` itself unless `strict`).
     func bestRank(_ p: String, strict: Bool = false, limit: Int = 4000) -> Int? {
         var i = lowerBound(p)

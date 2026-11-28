@@ -189,6 +189,10 @@ final class SharedStore {
     var translateLanguage: String { get { string("translateLanguage", "Spanish") } set { defaults.set(newValue, forKey: "translateLanguage") } }
     var hasCustomEndpoint: Bool { !baseURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
 
+    // MARK: Keyboard toggles (v1.8: one list shared by the app and the in-keyboard settings)
+    var prefs: PrefValues { PrefValues.load { self.defaults.object(forKey: $0) } }
+    func setPref(_ p: Pref, _ on: Bool) { defaults.set(PrefValues.stored(p, on), forKey: p.key) }
+
     // MARK: Personal dictionary
     var personalWords: [String] {
         get { defaults.stringArray(forKey: "personalWords") ?? [] }
