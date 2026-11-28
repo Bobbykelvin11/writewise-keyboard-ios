@@ -33,35 +33,60 @@ enum ReplyCore {
                    guide: "a quick, natural reply of one short sentence"),
         ReplyStyle(id: "professional", title: "Professional", icon: "briefcase.fill",
                    guide: "polite, clear and professional, but still human"),
+        ReplyStyle(id: "myreply", title: "My Reply", icon: "person.fill",
+                   guide: "sound exactly like me, using my natural phrasing and any of my usual words listed below; same length and energy I usually use; no extra polish or assistant vibe"),
+        ReplyStyle(id: "engaging", title: "Engaging", icon: "bubble.left.and.text.bubble.right",
+                   guide: "draw them in: react to what they said, show real interest, and end with a genuine question they can answer"),
+        ReplyStyle(id: "latereply", title: "Sorry for the Late Reply", icon: "clock.arrow.circlepath",
+                   guide: "start by briefly apologizing for the slow reply (warm, not dramatic), then actually answer what they said"),
+        ReplyStyle(id: "goodmorning", title: "Good Morning", icon: "sun.max.fill",
+                   guide: "a warm good-morning message; if they wrote something, greet them and reply to it; if there is no incoming message, write a standalone good morning they would want to receive"),
+        ReplyStyle(id: "howsday", title: "How's Your Day", icon: "hand.wave",
+                   guide: "check in and ask how their day is going; if they already said something, respond to it first, then ask about their day"),
     ]
-    static let defaultSelection = ["romantic", "keepgoing", "friendly", "detailed"]
-    static let maxSelected = 4
+    /// On by default: the previous 4 defaults plus the 5 styles added in v1.10. Flirty, Short and Professional stay off until you turn them on.
+    static let defaultSelection = ["romantic", "keepgoing", "friendly", "detailed", "myreply", "engaging", "latereply", "goodmorning", "howsday"]
+    /// Style IDs introduced in v1.10 — enabled once for existing installs that never had them.
+    static let addedInV110 = ["myreply", "engaging", "latereply", "goodmorning", "howsday"]
     static let maxTurns = 20
     static let idleReset: Double = 12 * 3600
 
     static func style(_ id: String) -> ReplyStyle? { styles.first { $0.id == id } }
 
-    /// Valid, de-duplicated, 1...4 styles in the canonical order.
+    /// Valid, de-duplicated styles in the canonical order. Empty is allowed (every style turned off).
     static func normalize(_ ids: [String]) -> [String] {
         var seen = Set<String>()
         let valid = ids.filter { style($0) != nil && seen.insert($0).inserted }
-        let ordered = styles.map(\.id).filter { valid.contains($0) }
-        let out = Array(ordered.prefix(maxSelected))
-        return out.isEmpty ? defaultSelection : out
+        return styles.map(\.id).filter { valid.contains($0) }
     }
 
-    /// Turns on/off a style in the selection (keeps at least one, at most four).
-    static func toggle(_ id: String, in ids: [String]) -> [String] {
+    /// Turn a style on or off. There is no cap; every style can be on at once, or all off.
+    static func set(_ id: String, on: Bool, in ids: [String]) -> [String] {
         var cur = normalize(ids)
-        if let i = cur.firstIndex(of: id) {
-            if cur.count > 1 { cur.remove(at: i) }
-        } else if cur.count < maxSelected {
-            cur.append(id)
+        if on {
+            if style(id) != nil, !cur.contains(id) { cur.append(id) }
         } else {
-            cur.removeLast()
-            cur.append(id)
+            cur.removeAll { $0 == id }
         }
         return normalize(cur)
+    }
+
+    /// Convenience for older call sites: flip a style on or off (may end up empty).
+    static func toggle(_ id: String, in ids: [String]) -> [String] {
+        set(id, on: !normalize(ids).contains(id), in: ids)
+    }
+
+    /// Good Morning and How's Your Day can be written with no incoming message.
+    static func canOpenWithoutMessage(_ ids: [String]) -> Bool {
+        normalize(ids).contains { $0 == "goodmorning" || $0 == "howsday" }
+    }
+
+    /// One-time: turn on the v1.10 styles for people who already had a saved list.
+    static func migrateEnabled(_ stored: [String], alreadyMigrated: Bool) -> [String] {
+        if alreadyMigrated { return normalize(stored) }
+        var ids = stored
+        for id in addedInV110 where !ids.contains(id) { ids.append(id) }
+        return normalize(ids)
     }
 
     // MARK: Conversation memory
@@ -118,17 +143,31 @@ enum ReplyCore {
     """
 
     /// The user message for the model: chat history, the latest message, styles and format.
-    static func prompt(styles ids: [String], history: [ConvoTurn], latest: String, draft: String, instruction: String) -> String {
+    static func prompt(styles ids: [String], history: [ConvoTurn], latest: String, draft: String, instruction: String,
+                       personalVocab: [String] = [], lastMe: String? = nil) -> String {
         let chosen = normalize(ids).compactMap(style)
         var p = ""
         let log = transcript(history.filter { squash($0.text) != squash(latest) }, limit: 2500)
         if !log.isEmpty { p += "Earlier in this conversation:\n\(log)\n\n" }
-        p += "Their latest message (reply to this):\n\"\"\"\n\(String(latest.suffix(2000)))\n\"\"\"\n\n"
+        let latestTrim = latest.trimmingCharacters(in: .whitespacesAndNewlines)
+        if latestTrim.isEmpty {
+            p += "There's no incoming message. Write a standalone message I could send, one per style (a greeting or a check-in is fine).\n\n"
+        } else {
+            p += "Their latest message (reply to this):\n\"\"\"\n\(String(latestTrim.suffix(2000)))\n\"\"\"\n\n"
+            p += lengthHint(latestTrim) + "\n"
+        }
         let d = draft.trimmingCharacters(in: .whitespacesAndNewlines)
         if !d.isEmpty && squash(d) != squash(latest) { p += "What I've started typing (build on it): \(String(d.suffix(400)))\n\n" }
         let ins = instruction.trimmingCharacters(in: .whitespacesAndNewlines)
         if !ins.isEmpty { p += "My extra instruction for every reply: \(ins)\n\n" }
-        p += lengthHint(latest) + "\n"
+        if chosen.contains(where: { $0.id == "myreply" }) {
+            let words = personalVocab.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+            if !words.isEmpty { p += "Words and names I actually use (only if they fit naturally): \(words.prefix(20).joined(separator: ", "))\n" }
+            if let me = lastMe?.trimmingCharacters(in: .whitespacesAndNewlines), !me.isEmpty {
+                p += "A recent message I sent (match this voice): \(String(me.suffix(300)))\n"
+            }
+            p += "For My Reply especially: sound like me, not like a writing assistant.\n"
+        }
         p += "Write \(chosen.count) different replies I could send, one per style:\n"
         for s in chosen { p += "- \(s.title): \(s.guide)\n" }
         p += "\nOutput exactly \(chosen.count) lines in this format and nothing else:\n"
@@ -175,7 +214,7 @@ enum ReplyCore {
     }
 
     /// Offline fallbacks so the panel is never empty.
-    static func templates(_ message: String, styles ids: [String]) -> [String: String] {
+    static func templates(_ message: String, styles ids: [String], personalVocab: [String] = [], lastMe: String? = nil) -> [String: String] {
         let m = message.lowercased()
         let q = m.contains("?")
         let thanks = m.contains("thank")
@@ -198,9 +237,124 @@ enum ReplyCore {
                 out[id] = q ? "Let me check and get back to you!" : "Sounds good!"
             case "professional":
                 out[id] = q ? "Thanks for asking. I'll look into it and get back to you shortly." : "Thank you for the update. I'll follow up shortly."
+            case "myreply":
+                out[id] = myReplyTemplate(message, q: q, thanks: thanks, personalVocab: personalVocab, lastMe: lastMe)
+            case "engaging":
+                out[id] = engagingTemplate(message, q: q, thanks: thanks)
+            case "latereply":
+                out[id] = lateReplyTemplate(message, q: q, thanks: thanks)
+            case "goodmorning":
+                out[id] = goodMorningTemplate(message, q: q)
+            case "howsday":
+                out[id] = howsDayTemplate(message)
             default: break
             }
         }
         return out
+    }
+
+    /// A short, safe echo of what they said, for weaving into a template.
+    static func snippet(_ message: String, max: Int = 42) -> String {
+        let t = message.trimmingCharacters(in: .whitespacesAndNewlines).replacingOccurrences(of: "\n", with: " ")
+        guard !t.isEmpty else { return "" }
+        if t.count <= max { return t }
+        let cut = String(t.prefix(max))
+        if let sp = cut.lastIndex(of: " ") { return String(cut[..<sp]) + "…" }
+        return cut + "…"
+    }
+
+    /// Stable pick so the same message keeps the same wording (hashValue is not stable across runs).
+    static func pick(_ options: [String], seed: String) -> String {
+        guard !options.isEmpty else { return "" }
+        var h = 0
+        for u in seed.lowercased().unicodeScalars { h = (h &* 31) &+ Int(u.value) }
+        return options[(h & 0x7fffffff) % options.count]
+    }
+
+    private static func myReplyTemplate(_ message: String, q: Bool, thanks: Bool, personalVocab: [String], lastMe: String?) -> String {
+        let m = message.trimmingCharacters(in: .whitespacesAndNewlines)
+        if m.isEmpty {
+            return pick(["Hey, just wanted to say hi.", "Hey, what's up?", "Hey — thinking of you, hope you're good."], seed: "myreply-empty")
+        }
+        let shortMe = (lastMe ?? "").split(whereSeparator: { $0.isWhitespace || $0.isNewline }).count <= 8 && !(lastMe ?? "").isEmpty
+        if thanks {
+            return pick(shortMe
+                        ? ["Of course, anytime.", "Yeah of course.", "Anytime."]
+                        : ["Of course, anytime.", "Yeah of course — happy to.", "Anytime, you know that."], seed: m + "t")
+        }
+        if q {
+            return pick(shortMe
+                        ? ["Hmm good question, let me think.", "Oh good question — I'll get back to you.", "Yeah let me think on that."]
+                        : ["Hmm good question. Let me think on it and I'll get back to you.", "Oh good question — give me a sec to think, I'll tell you straight.", "Yeah I want to answer that properly, one sec."], seed: m + "q")
+        }
+        return pick(shortMe
+                    ? ["Yeah I hear you.", "True, same.", "Got it, that makes sense."]
+                    : ["Yeah I hear you.", "True, I was thinking the same.", "Got it, that makes sense. Thanks for telling me."], seed: m)
+    }
+
+    private static func engagingTemplate(_ message: String, q: Bool, thanks: Bool) -> String {
+        let m = message.trimmingCharacters(in: .whitespacesAndNewlines)
+        if m.isEmpty {
+            return pick(["Hey! What's been the highlight of your day so far?", "Hey, what have you been up to today?", "Hi — I'm curious, what's going on with you lately?"], seed: "eng-empty")
+        }
+        if thanks {
+            return pick(["You're so welcome. What else has been going on with you?", "Anytime! So tell me, what's been the best part of your day?", "Of course! What's been on your mind besides this?"], seed: m + "t")
+        }
+        if q {
+            return pick(["That's a good one — I'll think it through. What's got you thinking about that?", "Ooh I like that question. What's the story behind it?", "Good question, let me sit with it. What would you do, honestly?"], seed: m + "q")
+        }
+        let snip = snippet(m, max: 36)
+        if !snip.isEmpty, snip.count <= 36, !snip.contains("…") {
+            return pick(["Oh I like this — tell me more about “\(snip)”. What happened next?", "Haha I love that. What made you think of “\(snip)”?", "This is great, I want the rest of the story. How did “\(snip)” go?"], seed: m)
+        }
+        return pick(["Oh I like this, tell me more — what happened next?", "Haha I love that. What happened after?", "This is great, I want the rest of the story. How did it go?"], seed: m)
+    }
+
+    private static func lateReplyTemplate(_ message: String, q: Bool, thanks: Bool) -> String {
+        let m = message.trimmingCharacters(in: .whitespacesAndNewlines)
+        if m.isEmpty {
+            return pick(["Sorry I'm late getting back to you — I still wanted to say hi. How are you?", "Sorry for the delayed reply! Just wanted you to know I didn't forget you. How have you been?", "Ah sorry this took me a bit — how's everything going?"], seed: "late-empty")
+        }
+        let snip = snippet(m, max: 36)
+        let quoted = !snip.isEmpty && snip.count <= 36 && !snip.contains("…")
+        if thanks {
+            return pick(["Sorry I'm just getting back to you — you're so welcome. I didn't mean to leave you hanging.", "Ah sorry for the delayed reply! Of course, happy to help. Thanks for waiting."], seed: m + "t")
+        }
+        if q {
+            return quoted
+                ? pick(["Sorry I'm just getting back to you — I saw your question about “\(snip)”. Let me think on that and I'll answer properly.", "Ah sorry for the delayed reply! Just caught this about “\(snip)”. Give me a moment and I'll get you a real answer."], seed: m + "q")
+                : pick(["Sorry I'm just getting back to you — I saw your question. Let me think on that and I'll answer properly.", "Ah sorry for the delayed reply! Just caught this. Give me a moment and I'll get you a real answer."], seed: m + "q")
+        }
+        return quoted
+            ? pick(["Sorry I'm just getting back to you — I just saw “\(snip)” and didn't want to leave you hanging.", "Ah sorry for the delayed reply! Just caught this about “\(snip)”. Thanks for your patience.", "Sorry this took me a bit — just saw “\(snip)”. I'm with you."], seed: m)
+            : pick(["Sorry I'm just getting back to you — I just saw this and didn't want to leave you hanging.", "Ah sorry for the delayed reply! Just caught this. Thanks for your patience.", "Sorry this took me a bit — I'm with you."], seed: m)
+    }
+
+    private static func goodMorningTemplate(_ message: String, q: Bool) -> String {
+        let m = message.trimmingCharacters(in: .whitespacesAndNewlines)
+        if m.isEmpty {
+            return pick(["Good morning ☀️ hoping your day starts easy. What's on the agenda?", "Morning! Just wanted to say hi and hope you slept well.", "Good morning, thinking of you. Hope today is a kind one."], seed: "gm-empty")
+        }
+        if q {
+            return pick(["Good morning ☀️ just saw this — I'll have a think and get back to you. Hope your morning is off to a good start.", "Morning! Catching up on this now, let me think on your question. How's your morning going?"], seed: m + "q")
+        }
+        let snip = snippet(m, max: 36)
+        if !snip.isEmpty, snip.count <= 36, !snip.contains("…") {
+            return pick(["Good morning ☀️ just saw this about “\(snip)”. Hope your morning is off to a good start.", "Morning! Catching up on “\(snip)” now. How's your morning going?"], seed: m)
+        }
+        return pick(["Good morning ☀️ just saw this — thanks for sending it. Hope your morning is off to a good start.", "Morning! Catching up on this now. How's your morning going?"], seed: m)
+    }
+
+    private static func howsDayTemplate(_ message: String) -> String {
+        let m = message.trimmingCharacters(in: .whitespacesAndNewlines)
+        let low = m.lowercased()
+        if m.isEmpty {
+            return pick(["Hey, how's your day going?", "Hey, just checking in — how's your day been so far?", "Hi, hope you're doing well — how's your day going?"], seed: "hd-empty")
+        }
+        let theyAsked = low.contains("how was your day") || low.contains("how's your day") || low.contains("how is your day") || low.contains("hows your day") || low.contains("how has your day")
+        if theyAsked {
+            return pick(["It's been a busy one, but I'm good! How about you, how's the rest of your day going?", "Pretty good on my end, thanks for asking. How's your day been so far?", "It's going alright, thank you. How has yours been?"], seed: m)
+        }
+        return pick(["Glad you texted. How's the rest of your day going?", "Nice to hear from you — how's your day been so far?", "Thanks for this. How's your day going?"], seed: m)
     }
 }
