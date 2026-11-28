@@ -279,7 +279,17 @@ enum AIService {
                                 allowNetwork: Bool, update: @escaping ([String: String], String) -> Void) async {
         let s = SharedStore.shared
         let ids = ReplyCore.normalize(styles)
-        let prompt = ReplyCore.prompt(styles: ids, history: history, latest: latest, draft: draft, instruction: instruction)
+        let lastMe = history.last(where: { $0.who == "me" })?.text
+        var vocab = s.personalWords
+        let frequent = Personalizer.shared.read { m in
+            m.typed.filter { $0.value >= PersonalModel.learnAfter }
+                .sorted { $0.value > $1.value }
+                .prefix(15)
+                .map(\.key)
+        }
+        for w in frequent where !vocab.contains(where: { $0.lowercased() == w.lowercased() }) { vocab.append(w) }
+        let prompt = ReplyCore.prompt(styles: ids, history: history, latest: latest, draft: draft, instruction: instruction,
+                                      personalVocab: vocab, lastMe: lastMe)
         if (s.provider == .auto || s.provider == .onDevice) && onDeviceAvailable {
             #if canImport(FoundationModels)
             if #available(iOS 26.0, *) {
@@ -315,7 +325,7 @@ enum AIService {
                 }
             }
         }
-        let t = ReplyCore.templates(latest, styles: ids)
+        let t = ReplyCore.templates(latest, styles: ids, personalVocab: vocab, lastMe: lastMe)
         DispatchQueue.main.async { update(t, "Quick replies (no AI available)") }
     }
 

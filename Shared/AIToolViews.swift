@@ -33,6 +33,7 @@ struct TextPrefsForm: View {
     var showType = true
     var text: Color = .primary
     var card: Color = Color(.secondarySystemBackground)
+    var replyStyles: Binding<[String]>? = nil
 
     private let cols = [GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8)]
 
@@ -60,6 +61,23 @@ struct TextPrefsForm: View {
                     }
                     .buttonStyle(.plain)
                 }
+            }
+            if let replyStyles {
+                label("AI Reply styles")
+                VStack(spacing: 0) {
+                    ForEach(ReplyCore.styles, id: \.id) { st in
+                        Toggle(isOn: Binding(
+                            get: { replyStyles.wrappedValue.contains(st.id) },
+                            set: { replyStyles.wrappedValue = ReplyCore.set(st.id, on: $0, in: replyStyles.wrappedValue) }
+                        )) {
+                            Label(st.title, systemImage: st.icon).foregroundColor(text)
+                        }
+                        .tint(Brand.accent)
+                        .padding(.vertical, 4)
+                    }
+                }
+                Text("Styles that are on appear as chips in the keyboard's AI Reply panel. Turn one off to hide it from the keyboard; it stays listed here. If this doesn't reach the keyboard (free Apple ID sideloads can't share settings), hold the W badge and use the AI Reply style toggles there.")
+                    .font(.system(size: 11)).foregroundColor(text.opacity(0.7))
             }
         }
     }

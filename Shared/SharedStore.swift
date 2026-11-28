@@ -142,7 +142,16 @@ final class SharedStore {
 
     // MARK: AI Reply
     var replyStyleIDs: [String] {
-        get { ReplyCore.normalize(defaults.stringArray(forKey: "replyStyles") ?? ReplyCore.defaultSelection) }
+        get {
+            let migrated = defaults.bool(forKey: "replyStylesV110")
+            let stored = defaults.stringArray(forKey: "replyStyles")
+            let ids = ReplyCore.migrateEnabled(stored ?? ReplyCore.defaultSelection, alreadyMigrated: migrated)
+            if !migrated {
+                defaults.set(true, forKey: "replyStylesV110")
+                if stored != nil { defaults.set(ids, forKey: "replyStyles") }
+            }
+            return ids
+        }
         set { defaults.set(ReplyCore.normalize(newValue), forKey: "replyStyles") }
     }
     /// Rolling conversation memory (stays on this iPhone, cleared from the reply panel).
