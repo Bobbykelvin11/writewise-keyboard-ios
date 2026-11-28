@@ -248,8 +248,8 @@ final class SettingsModel: ObservableObject {
     func toggleReplyStyle(_ id: String) { replyStyles = ReplyCore.toggle(id, in: replyStyles) }
 
     func replyStyleBinding(_ id: String) -> Binding<Bool> {
-        Binding(get: { replyStyles.contains(id) },
-                set: { on in replyStyles = ReplyCore.set(id, on: on, in: replyStyles) })
+        Binding(get: { self.replyStyles.contains(id) },
+                set: { on in self.replyStyles = ReplyCore.set(id, on: on, in: self.replyStyles) })
     }
 
     func addWord(_ w: String) { s.addWord(w); words = s.personalWords }
