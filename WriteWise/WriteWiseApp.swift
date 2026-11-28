@@ -191,7 +191,7 @@ final class SettingsModel: ObservableObject {
     func apply(_ p: AIPreset) {
         baseURL = p.baseURL
         model = p.model
-        if provider == .offline || provider == .onDevice { provider = .auto }
+        if provider == .offline { provider = .auto }
     }
 
     func addWord(_ w: String) { s.addWord(w); words = s.personalWords }
@@ -201,11 +201,27 @@ final class SettingsModel: ObservableObject {
     }
 }
 
+struct FieldRow<Content: View>: View {
+    let title: String
+    let hint: String
+    @ViewBuilder let content: () -> Content
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(title).font(.caption.weight(.semibold)).foregroundColor(.secondary)
+            content()
+            if !hint.isEmpty { Text(hint).font(.caption2).foregroundColor(.secondary) }
+        }
+        .padding(.vertical, 2)
+    }
+}
+
 struct SettingsView: View {
     @StateObject private var m = SettingsModel()
     @State private var newWord = ""
     @State private var testResult = ""
     @State private var testing = false
+    @State private var models: [String] = []
 
     var body: some View {
         NavigationStack {
@@ -236,34 +252,47 @@ struct SettingsView: View {
                     } label: {
                         Label("Fill from a preset", systemImage: "list.bullet.rectangle")
                     }
-                    TextField("API base URL (OpenAI-compatible)", text: $m.baseURL)
-                        .keyboardType(.URL).textInputAutocapitalization(.never).autocorrectionDisabled()
-                    SecureField("API key (blank for Ollama / LM Studio)", text: $m.apiKey)
-                        .textInputAutocapitalization(.never).autocorrectionDisabled()
-                    TextField("Model", text: $m.model)
-                        .textInputAutocapitalization(.never).autocorrectionDisabled()
-                    TextField("Translate to", text: $m.translateLanguage)
-                    Button {
-                        testing = true
-                        testResult = ""
-                        Task {
-                            do {
-                                let r = try await AIService.runCustom(system: "Reply with exactly: OK", user: "Say OK")
-                                await MainActor.run { testResult = "Connected: \(r.prefix(60))"; testing = false }
-                            } catch {
-                                let msg = error.localizedDescription
-                                await MainActor.run { testResult = "Failed: \(msg)"; testing = false }
-                            }
-                        }
-                    } label: {
-                        HStack { Text("Test connection"); if testing { Spacer(); ProgressView() } }
+                    FieldRow(title: "API URL", hint: "OpenAI-compatible base URL") {
+                        TextField("https://api.groq.com/openai/v1", text: $m.baseURL)
+                            .keyboardType(.URL).textInputAutocapitalization(.never).autocorrectionDisabled()
                     }
-                    .disabled(m.baseURL.isEmpty || testing)
-                    if !testResult.isEmpty { Text(testResult).font(.footnote) }
+                    FieldRow(title: "API key", hint: "Leave blank only for Ollama / LM Studio on your computer") {
+                        SecureField("Paste your key", text: $m.apiKey)
+                            .textInputAutocapitalization(.never).autocorrectionDisabled()
+                    }
+                    FieldRow(title: "Model", hint: models.isEmpty ? "Tap Test connection to load the models your key can use" : "\(models.count) models available") {
+                        TextField("llama-3.3-70b-versatile", text: $m.model)
+                            .textInputAutocapitalization(.never).autocorrectionDisabled()
+                    }
+                    if !models.isEmpty {
+                        Picker("Choose model", selection: $m.model) {
+                            if !models.contains(m.model) { Text(m.model.isEmpty ? "—" : m.model).tag(m.model) }
+                            ForEach(models, id: \.self) { Text($0).tag($0) }
+                        }
+                        .pickerStyle(.navigationLink)
+                    }
+                    Button {
+                        testConnection()
+                    } label: {
+                        HStack { Label("Test connection", systemImage: "bolt.horizontal.circle"); if testing { Spacer(); ProgressView() } }
+                    }
+                    .disabled(m.baseURL.trimmingCharacters(in: .whitespaces).isEmpty || testing)
+                    if !testResult.isEmpty {
+                        Text(testResult).font(.footnote)
+                            .foregroundColor(testResult.hasPrefix("✅") ? .green : .red)
+                    }
                 } header: {
                     Text("AI")
                 } footer: {
                     Text("On-device by default: Apple Intelligence (iOS 26) runs on your iPhone. Without it, add a free Groq or OpenRouter key, or point to Ollama / LM Studio on your computer. Presets: \(AIPreset.all.map { "\($0.name) — \($0.note)" }.joined(separator: " · ")). Your key is stored only on this iPhone.")
+                }
+
+                Section {
+                    FieldRow(title: "Translate to", hint: "Language used by the Translate action") {
+                        TextField("Spanish", text: $m.translateLanguage)
+                    }
+                } header: {
+                    Text("Translate")
                 }
 
                 Section {
@@ -288,6 +317,35 @@ struct SettingsView: View {
                 }
             }
             .navigationTitle("Settings")
+        }
+    }
+
+    func testConnection() {
+        testResult = ""
+        if m.apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !AIService.isLocalServer {
+            testResult = "❌ API key is empty. Paste your key above (Groq keys are free at console.groq.com)."
+            return
+        }
+        testing = true
+        Task {
+            var list: [String] = []
+            var listError: String?
+            do { list = try await AIService.listModels() } catch { listError = error.localizedDescription }
+            var chatResult: String
+            do {
+                let r = try await AIService.runCustom(system: "Reply with exactly: OK", user: "Say OK")
+                chatResult = "✅ Connected with \(SharedStore.shared.model.isEmpty ? "the default model" : SharedStore.shared.model): \(r.prefix(40))"
+            } catch {
+                chatResult = "❌ \(error.localizedDescription)"
+                if !list.isEmpty && !list.contains(SharedStore.shared.model) { chatResult += " Pick a model from the list below." }
+            }
+            if list.isEmpty, let le = listError, chatResult.hasPrefix("❌") { chatResult += " (Models: \(le))" }
+            let final = chatResult
+            await MainActor.run {
+                models = list
+                testResult = final
+                testing = false
+            }
         }
     }
 }

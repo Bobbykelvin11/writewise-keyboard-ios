@@ -123,7 +123,10 @@ enum AIService {
         let s = SharedStore.shared
         switch s.provider {
         case .offline: return "Offline rules"
-        case .onDevice: return onDeviceAvailable ? "Apple on-device AI" : "Offline rules (Apple AI unavailable)"
+        case .onDevice:
+            if onDeviceAvailable { return "Apple on-device AI" }
+            if s.hasCustomEndpoint && allowNetwork { return "Your API (Apple AI unavailable)" }
+            return "Offline rules (Apple AI unavailable)"
         case .custom:
             if !s.hasCustomEndpoint { return "Offline rules (no API set)" }
             return allowNetwork ? "Your API (\(s.model.isEmpty ? "default model" : s.model))" : "Offline rules (turn on Full Access for your API)"
@@ -178,7 +181,8 @@ enum AIService {
                 if !out.isEmpty { return AIOutput(text: out, engine: "Apple on-device AI") }
             } catch { lastError = error }
         }
-        let useCustom = provider == .custom || provider == .auto || (provider == .onDevice && !onDeviceAvailable)
+        // Your API is the main engine for .custom and the fallback for .auto / .onDevice.
+        let useCustom = provider != .offline
         if useCustom && s.hasCustomEndpoint && allowNetwork {
             do {
                 let out = clean(try await runCustom(system: system, user: user))
@@ -206,21 +210,62 @@ enum AIService {
         throw AIError.needsAI("Apple on-device AI isn't available on this iPhone.")
     }
 
-    static func runCustom(system: String, user: String) async throws -> String {
-        let s = SharedStore.shared
-        var base = s.baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+    static func normalizedBase() -> String {
+        var base = SharedStore.shared.baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
         while base.hasSuffix("/") { base.removeLast() }
-        let urlString = base.hasSuffix("/chat/completions") ? base : base + "/chat/completions"
-        guard let url = URL(string: urlString), url.scheme != nil else { throw AIError.network("The API URL isn't valid.") }
-        var req = URLRequest(url: url, timeoutInterval: 60)
-        req.httpMethod = "POST"
-        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        let key = s.apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        if base.hasSuffix("/chat/completions") { base = String(base.dropLast("/chat/completions".count)) }
+        return base
+    }
+
+    /// True for servers on your own computer/network (Ollama, LM Studio) that need no key.
+    static var isLocalServer: Bool {
+        guard let host = URL(string: normalizedBase())?.host?.lowercased() else { return false }
+        return host == "localhost" || host.hasSuffix(".local") || host.hasPrefix("192.168.") || host.hasPrefix("10.")
+            || host.hasPrefix("172.") || host.hasPrefix("127.") || host.hasPrefix("100.")
+    }
+
+    private static func authorizedRequest(_ url: URL, timeout: TimeInterval) -> URLRequest {
+        var req = URLRequest(url: url, timeoutInterval: timeout)
+        let key = SharedStore.shared.apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
         if !key.isEmpty { req.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization") }
         req.setValue("WriteWise", forHTTPHeaderField: "X-Title")
+        return req
+    }
+
+    private static func errorMessage(_ json: [String: Any]) -> String? {
+        if let err = json["error"] as? [String: Any], let msg = err["message"] as? String { return msg }
+        return json["error"] as? String
+    }
+
+    static func runCustom(system: String, user: String) async throws -> String {
+        let s = SharedStore.shared
         let model = s.model.trimmingCharacters(in: .whitespacesAndNewlines)
+        do {
+            return try await chat(model: model.isEmpty ? "gpt-4o-mini" : model, system: system, user: user)
+        } catch AIError.network(let msg) {
+            // Groq retires models now and then: fall back to the small always-on model.
+            let lower = msg.lowercased()
+            if normalizedBase().contains("groq.com"), model != "llama-3.1-8b-instant",
+               lower.contains("does not exist") || lower.contains("decommissioned") || lower.contains("not found") {
+                return try await chat(model: "llama-3.1-8b-instant", system: system, user: user)
+            }
+            throw AIError.network(msg)
+        }
+    }
+
+    private static func chat(model: String, system: String, user: String) async throws -> String {
+        let s = SharedStore.shared
+        if s.apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !isLocalServer {
+            throw AIError.network("API key is empty. Paste your key in WriteWise > Settings > AI > API key.")
+        }
+        guard let url = URL(string: normalizedBase() + "/chat/completions"), url.scheme != nil else {
+            throw AIError.network("The API URL isn't valid.")
+        }
+        var req = authorizedRequest(url, timeout: 60)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         let body: [String: Any] = [
-            "model": model.isEmpty ? "gpt-4o-mini" : model,
+            "model": model,
             "temperature": 0.6,
             "messages": [["role": "system", "content": system], ["role": "user", "content": user]],
         ]
@@ -230,14 +275,34 @@ enum AIService {
         guard let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
             throw AIError.network("The AI server answered with HTTP \(code).")
         }
-        if let err = json["error"] as? [String: Any], let msg = err["message"] as? String { throw AIError.network(msg) }
-        if let msg = json["error"] as? String { throw AIError.network(msg) }
+        if let msg = errorMessage(json) { throw AIError.network(msg) }
         guard let choices = json["choices"] as? [[String: Any]],
               let message = choices.first?["message"] as? [String: Any],
               let content = message["content"] as? String else {
             throw AIError.network("Unexpected answer from the AI server (HTTP \(code)).")
         }
         return content
+    }
+
+    /// GET {base}/models: the model names this key can use.
+    static func listModels() async throws -> [String] {
+        let s = SharedStore.shared
+        if s.apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !isLocalServer {
+            throw AIError.network("API key is empty.")
+        }
+        guard let url = URL(string: normalizedBase() + "/models"), url.scheme != nil else {
+            throw AIError.network("The API URL isn't valid.")
+        }
+        let (data, resp) = try await URLSession.shared.data(for: authorizedRequest(url, timeout: 20))
+        let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+        guard let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
+            throw AIError.network("The AI server answered with HTTP \(code).")
+        }
+        if let msg = errorMessage(json) { throw AIError.network(msg) }
+        let items = (json["data"] as? [[String: Any]]) ?? (json["models"] as? [[String: Any]]) ?? []
+        let ids = items.compactMap { ($0["id"] as? String) ?? ($0["name"] as? String) }
+        if ids.isEmpty { throw AIError.network("No models found (HTTP \(code)).") }
+        return ids.sorted()
     }
 
     static func clean(_ s: String) -> String {

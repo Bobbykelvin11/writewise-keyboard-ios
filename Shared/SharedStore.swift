@@ -7,7 +7,7 @@ enum AIProvider: String, CaseIterable, Identifiable {
     var title: String {
         switch self {
         case .auto: return "Auto (best available)"
-        case .onDevice: return "Apple on-device only"
+        case .onDevice: return "Apple on-device (Apple Intelligence)"
         case .custom: return "My API key / URL"
         case .offline: return "Offline rules only"
         }
@@ -22,8 +22,8 @@ struct AIPreset: Identifiable, Hashable {
     let note: String
 
     static let all: [AIPreset] = [
-        AIPreset(id: "groq", name: "Groq (free tier)", baseURL: "https://api.groq.com/openai/v1", model: "llama-3.1-8b-instant", note: "Free key at console.groq.com"),
-        AIPreset(id: "openrouter", name: "OpenRouter", baseURL: "https://openrouter.ai/api/v1", model: "meta-llama/llama-3.3-70b-instruct:free", note: "Key at openrouter.ai. Models ending in :free cost nothing."),
+        AIPreset(id: "groq", name: "Groq (free tier)", baseURL: "https://api.groq.com/openai/v1", model: "llama-3.3-70b-versatile", note: "Free key at console.groq.com (falls back to llama-3.1-8b-instant)"),
+        AIPreset(id: "openrouter", name: "OpenRouter", baseURL: "https://openrouter.ai/api/v1", model: "openrouter/free", note: "Free key at openrouter.ai. openrouter/free picks a free model; ids ending in :free cost nothing."),
         AIPreset(id: "openai", name: "OpenAI", baseURL: "https://api.openai.com/v1", model: "gpt-4o-mini", note: "Paid key at platform.openai.com"),
         AIPreset(id: "ollama", name: "Ollama (your computer)", baseURL: "http://192.168.1.10:11434/v1", model: "llama3.2", note: "Put your computer's IP. No key needed."),
         AIPreset(id: "lmstudio", name: "LM Studio (your computer)", baseURL: "http://192.168.1.10:1234/v1", model: "local-model", note: "Start LM Studio's server. No key needed."),
@@ -76,7 +76,11 @@ final class SharedStore {
     var showTone: Bool { get { bool("showTone", true) } set { defaults.set(newValue, forKey: "showTone") } }
 
     var provider: AIProvider {
-        get { AIProvider(rawValue: string("provider", "auto")) ?? .auto }
+        get {
+            if let raw = defaults.string(forKey: "provider"), let p = AIProvider(rawValue: raw) { return p }
+            // Not chosen yet: Apple on-device whenever it's available.
+            return AIService.onDeviceAvailable ? .onDevice : .auto
+        }
         set { defaults.set(newValue.rawValue, forKey: "provider") }
     }
     var baseURL: String { get { string("baseURL") } set { defaults.set(newValue, forKey: "baseURL") } }
