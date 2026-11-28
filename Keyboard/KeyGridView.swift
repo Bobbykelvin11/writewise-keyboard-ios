@@ -1,0 +1,560 @@
+import UIKit
+
+enum KBPage { case letters, numbers, symbols }
+enum ShiftState { case off, on, locked }
+
+enum KeyKind: Equatable {
+    case char(String)
+    case shift, delete, page, symbols, globe, space, ret
+}
+
+protocol KeyGridDelegate: AnyObject {
+    func gridInsert(_ s: String)
+    func gridReplaceLast(with s: String)
+    func gridDelete()
+    func gridDeleteWord()
+    func gridSpace()
+    func gridReturn()
+    func gridShift()
+    func gridPageToggle()
+    func gridSymbolsToggle()
+    func gridGlobe()
+    func gridMoveCursor(_ offset: Int)
+    func gridFeedback()
+}
+
+struct KeyTheme {
+    let dark: Bool
+    var background: UIColor { dark ? UIColor(white: 0.10, alpha: 1) : UIColor(red: 0.82, green: 0.84, blue: 0.87, alpha: 1) }
+    var key: UIColor { dark ? UIColor(white: 0.40, alpha: 1) : .white }
+    var special: UIColor { dark ? UIColor(white: 0.25, alpha: 1) : UIColor(red: 0.67, green: 0.70, blue: 0.75, alpha: 1) }
+    var pressed: UIColor { dark ? UIColor(white: 0.55, alpha: 1) : UIColor(red: 0.67, green: 0.70, blue: 0.75, alpha: 1) }
+    var specialPressed: UIColor { dark ? UIColor(white: 0.40, alpha: 1) : .white }
+    var text: UIColor { dark ? .white : .black }
+    var accent: UIColor { UIColor(red: 0.42, green: 0.36, blue: 0.91, alpha: 1) }
+}
+
+/// A single key cap: lightweight UIView, no Auto Layout, not interactive (the grid handles touches).
+final class KeyCapView: UIView {
+    let kind: KeyKind
+    let label = UILabel()
+    let icon = UIImageView()
+    var isSpecial: Bool {
+        if case .char = kind { return false }
+        return kind != .space
+    }
+
+    init(kind: KeyKind) {
+        self.kind = kind
+        super.init(frame: .zero)
+        isUserInteractionEnabled = false
+        layer.cornerRadius = 6
+        layer.cornerCurve = .continuous
+        layer.shadowColor = UIColor.black.cgColor
+        layer.shadowOpacity = 0.30
+        layer.shadowOffset = CGSize(width: 0, height: 1)
+        layer.shadowRadius = 0
+        label.textAlignment = .center
+        label.adjustsFontSizeToFitWidth = true
+        label.minimumScaleFactor = 0.6
+        icon.contentMode = .center
+        addSubview(label)
+        addSubview(icon)
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        label.frame = bounds.insetBy(dx: 2, dy: 0)
+        icon.frame = bounds
+        layer.shadowPath = UIBezierPath(roundedRect: bounds, cornerRadius: 6).cgPath
+    }
+}
+
+final class KeyGridView: UIView, UIInputViewAudioFeedback {
+    weak var delegate: KeyGridDelegate?
+
+    var enableInputClicksWhenVisible: Bool { true }
+
+    private(set) var page: KBPage = .letters
+    private(set) var shift: ShiftState = .on
+    private var showGlobe = true
+    private var returnTitle = "return"
+    private var returnAccent = false
+    private var theme = KeyTheme(dark: false)
+
+    private var keys: [KeyCapView] = []
+    private var hitRects: [CGRect] = []
+    private var builtFor: (KBPage, Bool)?
+
+    // Popups
+    private let bubble = UIView()
+    private let bubbleLabel = UILabel()
+    private let accentStrip = UIView()
+    private var accentLabels: [UILabel] = []
+    private var accentOptions: [String] = []
+    private var accentIndex = -1
+
+    private struct TouchInfo {
+        let key: KeyCapView
+        let start: CGPoint
+        var lastX: CGFloat
+        var trackpad = false
+        var swipeDeleted = 0
+        var longPressTimer: Timer?
+        var accentShown = false
+    }
+    private var touchesInfo: [ObjectIdentifier: TouchInfo] = [:]
+    private var repeatTimer: Timer?
+    private var repeatCount = 0
+    private var trackpadOn = false { didSet { if trackpadOn != oldValue { updateLabels() } } }
+
+    static let accents: [String: [String]] = [
+        "e": ["e", "é", "è", "ê", "ë", "ē"], "a": ["a", "à", "á", "â", "ä", "æ", "ã", "å"],
+        "o": ["o", "ô", "ö", "ò", "ó", "œ", "ø", "õ"], "u": ["u", "û", "ü", "ù", "ú", "ū"],
+        "i": ["i", "î", "ï", "í", "ī", "ì"], "c": ["c", "ç", "ć", "č"], "n": ["n", "ñ", "ń"],
+        "s": ["s", "ß", "ś", "š"], "y": ["y", "ÿ"], "z": ["z", "ž", "ź", "ż"], "l": ["l", "ł"],
+        "-": ["-", "–", "—", "•"], "$": ["$", "€", "£", "¥", "₦", "₹"], "?": ["?", "¿"], "!": ["!", "¡"],
+        "'": ["'", "’", "‘", "`"], "\"": ["\"", "”", "“", "„"], "0": ["0", "°"], "&": ["&", "§"], ".": [".", "…"],
+    ]
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        isMultipleTouchEnabled = true
+        clipsToBounds = false
+        bubble.isUserInteractionEnabled = false
+        bubble.layer.cornerRadius = 9
+        bubble.layer.cornerCurve = .continuous
+        bubble.layer.shadowColor = UIColor.black.cgColor
+        bubble.layer.shadowOpacity = 0.35
+        bubble.layer.shadowRadius = 3
+        bubble.layer.shadowOffset = CGSize(width: 0, height: 1)
+        bubble.isHidden = true
+        bubbleLabel.textAlignment = .center
+        bubbleLabel.font = .systemFont(ofSize: 34, weight: .regular)
+        bubble.addSubview(bubbleLabel)
+        accentStrip.isUserInteractionEnabled = false
+        accentStrip.layer.cornerRadius = 9
+        accentStrip.layer.shadowColor = UIColor.black.cgColor
+        accentStrip.layer.shadowOpacity = 0.35
+        accentStrip.layer.shadowRadius = 4
+        accentStrip.isHidden = true
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    // MARK: Public state
+
+    func configure(page: KBPage? = nil, shift: ShiftState? = nil, showGlobe: Bool? = nil, returnTitle: String? = nil, returnAccent: Bool? = nil) {
+        var rebuild = false
+        var relabel = false
+        if let p = page, p != self.page { self.page = p; rebuild = true }
+        if let g = showGlobe, g != self.showGlobe { self.showGlobe = g; rebuild = true }
+        if let s = shift, s != self.shift { self.shift = s; relabel = true }
+        if let r = returnTitle, r != self.returnTitle { self.returnTitle = r; relabel = true }
+        if let a = returnAccent, a != self.returnAccent { self.returnAccent = a; relabel = true }
+        if rebuild { builtFor = nil; setNeedsLayout() } else if relabel { updateLabels() }
+    }
+
+    func apply(theme: KeyTheme) {
+        guard theme.dark != self.theme.dark || keys.isEmpty else { return }
+        self.theme = theme
+        backgroundColor = theme.background
+        bubble.backgroundColor = theme.key
+        bubbleLabel.textColor = theme.text
+        accentStrip.backgroundColor = theme.key
+        updateLabels()
+    }
+
+    // MARK: Layout
+
+    private func rows() -> [[KeyKind]] {
+        func chars(_ s: [String]) -> [KeyKind] { s.map { KeyKind.char($0) } }
+        switch page {
+        case .letters:
+            return [chars(["q", "w", "e", "r", "t", "y", "u", "i", "o", "p"]),
+                    chars(["a", "s", "d", "f", "g", "h", "j", "k", "l"]),
+                    [.shift] + chars(["z", "x", "c", "v", "b", "n", "m"]) + [.delete],
+                    bottomRow()]
+        case .numbers:
+            return [chars(["1", "2", "3", "4", "5", "6", "7", "8", "9", "0"]),
+                    chars(["-", "/", ":", ";", "(", ")", "$", "&", "@", "\""]),
+                    [.symbols] + chars([".", ",", "?", "!", "'"]) + [.delete],
+                    bottomRow()]
+        case .symbols:
+            return [chars(["[", "]", "{", "}", "#", "%", "^", "*", "+", "="]),
+                    chars(["_", "\\", "|", "~", "<", ">", "€", "£", "¥", "•"]),
+                    [.symbols] + chars([".", ",", "?", "!", "'"]) + [.delete],
+                    bottomRow()]
+        }
+    }
+
+    private func bottomRow() -> [KeyKind] {
+        showGlobe ? [.page, .globe, .space, .ret] : [.page, .space, .ret]
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        if builtFor == nil || builtFor! != (page, showGlobe) || keys.isEmpty {
+            keys.forEach { $0.removeFromSuperview() }
+            keys = rows().flatMap { $0 }.map { KeyCapView(kind: $0) }
+            keys.forEach { addSubview($0) }
+            if bubble.superview == nil { addSubview(bubble) }
+            bringSubviewToFront(bubble)
+            if accentStrip.superview == nil { addSubview(accentStrip) }
+            bringSubviewToFront(accentStrip)
+            builtFor = (page, showGlobe)
+            updateLabels()
+        }
+        layoutKeys()
+    }
+
+    private func layoutKeys() {
+        let W = bounds.width, H = bounds.height
+        guard W > 0, H > 0 else { return }
+        let rowsK = rows()
+        let rowH = (H - 4) / 4
+        let unit = W / 10
+        hitRects = []
+        var idx = 0
+        for (r, row) in rowsK.enumerated() {
+            let y = 2 + CGFloat(r) * rowH
+            var widths: [CGFloat] = []
+            switch r {
+            case 0:
+                widths = Array(repeating: unit, count: row.count)
+            case 1:
+                widths = Array(repeating: unit, count: row.count)
+            case 2:
+                let side = unit * 1.4
+                let n = CGFloat(row.count - 2)
+                let mid = page == .letters ? unit : (W - 2 * side) / n
+                widths = [side] + Array(repeating: mid, count: row.count - 2) + [side]
+            default:
+                let pageW = unit * 1.25, globeW = unit * 1.1, retW = unit * 2.2
+                let space = W - pageW - retW - (showGlobe ? globeW : 0)
+                widths = showGlobe ? [pageW, globeW, space, retW] : [pageW, space, retW]
+            }
+            let total = widths.reduce(0, +)
+            var x = (W - total) / 2
+            if r == 2 && page == .letters {
+                // shift at left edge, delete at right edge, letters centered
+                x = 0
+            }
+            var slots: [CGRect] = []
+            for (i, w) in widths.enumerated() {
+                var slotX = x
+                if r == 2 && page == .letters {
+                    if i == 0 { slotX = 0 } else if i == widths.count - 1 { slotX = W - w } else {
+                        let lettersW = CGFloat(widths.count - 2) * unit
+                        slotX = (W - lettersW) / 2 + CGFloat(i - 1) * unit
+                    }
+                }
+                slots.append(CGRect(x: slotX, y: y, width: w, height: rowH))
+                x = slotX + w
+            }
+            for (i, slot) in slots.enumerated() {
+                let key = keys[idx]
+                key.frame = slot.insetBy(dx: 3, dy: 5)
+                // Hit areas cover the gaps: extend to midpoints between neighbours and to edges.
+                let left = i == 0 ? 0 : (slots[i - 1].maxX + slot.minX) / 2
+                let right = i == slots.count - 1 ? W : (slot.maxX + slots[i + 1].minX) / 2
+                let top = r == 0 ? -40 : y
+                let bottom = r == rowsK.count - 1 ? H + 20 : y + rowH
+                hitRects.append(CGRect(x: left, y: top, width: right - left, height: bottom - top))
+                idx += 1
+            }
+        }
+    }
+
+    private func keyIndex(at p: CGPoint) -> Int? {
+        if let i = hitRects.firstIndex(where: { $0.contains(p) }) { return i }
+        var best: Int?
+        var bestD = CGFloat.greatestFiniteMagnitude
+        for (i, r) in hitRects.enumerated() {
+            let dx = max(r.minX - p.x, 0, p.x - r.maxX), dy = max(r.minY - p.y, 0, p.y - r.maxY)
+            let d = dx * dx + dy * dy
+            if d < bestD { bestD = d; best = i }
+        }
+        return best
+    }
+
+    func display(_ s: String) -> String {
+        (page == .letters && shift != .off) ? s.uppercased() : s
+    }
+
+    func updateLabels() {
+        for k in keys {
+            let special = k.isSpecial
+            k.backgroundColor = special ? theme.special : theme.key
+            k.label.textColor = theme.text
+            k.icon.tintColor = theme.text
+            k.icon.image = nil
+            k.label.text = nil
+            k.alpha = 1
+            switch k.kind {
+            case .char(let s):
+                k.label.text = display(s)
+                k.label.font = .systemFont(ofSize: 23, weight: .regular)
+                k.alpha = trackpadOn ? 0.15 : 1
+            case .shift:
+                let name = shift == .off ? "shift" : (shift == .on ? "shift.fill" : "capslock.fill")
+                k.icon.image = UIImage(systemName: name, withConfiguration: UIImage.SymbolConfiguration(pointSize: 18, weight: .regular))
+                if shift != .off { k.backgroundColor = theme.key }
+            case .delete:
+                k.icon.image = UIImage(systemName: "delete.left", withConfiguration: UIImage.SymbolConfiguration(pointSize: 18, weight: .regular))
+            case .page:
+                k.label.text = page == .letters ? "123" : "ABC"
+                k.label.font = .systemFont(ofSize: 16)
+            case .symbols:
+                k.label.text = page == .numbers ? "#+=" : "123"
+                k.label.font = .systemFont(ofSize: 16)
+            case .globe:
+                k.icon.image = UIImage(systemName: "globe", withConfiguration: UIImage.SymbolConfiguration(pointSize: 18, weight: .regular))
+            case .space:
+                k.label.text = trackpadOn ? "" : "space"
+                k.label.font = .systemFont(ofSize: 16)
+            case .ret:
+                k.label.text = returnTitle
+                k.label.font = .systemFont(ofSize: 16, weight: returnAccent ? .semibold : .regular)
+                if returnAccent {
+                    k.backgroundColor = theme.accent
+                    k.label.textColor = .white
+                }
+            }
+        }
+    }
+
+    private func setPressed(_ k: KeyCapView, _ on: Bool) {
+        if on {
+            switch k.kind {
+            case .char: break // the pop-up bubble shows the press
+            case .space: k.backgroundColor = theme.pressed
+            default: k.backgroundColor = theme.specialPressed
+            }
+        } else {
+            updateKeyColor(k)
+        }
+    }
+
+    private func updateKeyColor(_ k: KeyCapView) {
+        k.backgroundColor = k.isSpecial ? theme.special : theme.key
+        if k.kind == .shift && shift != .off { k.backgroundColor = theme.key }
+        if k.kind == .ret && returnAccent { k.backgroundColor = theme.accent }
+    }
+
+    // MARK: Popups
+
+    private func showBubble(for k: KeyCapView, text: String) {
+        let f = k.frame
+        let w = f.width + 20, top: CGFloat = 54, h = f.height + top
+        var x = f.midX - w / 2
+        x = max(0, min(bounds.width - w, x))
+        bubble.frame = CGRect(x: x, y: f.maxY - h, width: w, height: h)
+        bubbleLabel.frame = CGRect(x: 0, y: 2, width: w, height: top)
+        bubbleLabel.text = text
+        bubble.isHidden = false
+        bringSubviewToFront(bubble)
+    }
+
+    private func hideBubble() { bubble.isHidden = true }
+
+    private func showAccents(for k: KeyCapView, options: [String]) {
+        hideBubble()
+        accentOptions = options.map { display($0) }
+        accentLabels.forEach { $0.removeFromSuperview() }
+        accentLabels = []
+        let cellW = max(32, k.frame.width + 2), h = k.frame.height + 8
+        let w = cellW * CGFloat(options.count) + 8
+        var x = k.frame.midX - cellW / 2 - 4
+        if x + w > bounds.width { x = bounds.width - w }
+        x = max(0, x)
+        accentStrip.frame = CGRect(x: x, y: k.frame.minY - h - 6, width: w, height: h)
+        for (i, o) in accentOptions.enumerated() {
+            let l = UILabel(frame: CGRect(x: 4 + CGFloat(i) * cellW, y: 4, width: cellW, height: h - 8))
+            l.text = o
+            l.textAlignment = .center
+            l.font = .systemFont(ofSize: 24)
+            l.textColor = theme.text
+            l.layer.cornerRadius = 6
+            l.clipsToBounds = true
+            accentStrip.addSubview(l)
+            accentLabels.append(l)
+        }
+        accentStrip.isHidden = false
+        bringSubviewToFront(accentStrip)
+        selectAccent(0)
+    }
+
+    private func selectAccent(_ i: Int) {
+        accentIndex = i
+        for (j, l) in accentLabels.enumerated() {
+            l.backgroundColor = j == i ? theme.accent : .clear
+            l.textColor = j == i ? .white : theme.text
+        }
+    }
+
+    private func hideAccents() {
+        accentStrip.isHidden = true
+        accentIndex = -1
+    }
+
+    // MARK: Touches (fire on touch-down, no gesture-recognizer delay)
+
+    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
+        for t in touches {
+            let p = t.location(in: self)
+            guard let i = keyIndex(at: p), i < keys.count else { continue }
+            let k = keys[i]
+            var info = TouchInfo(key: k, start: p, lastX: p.x)
+            delegate?.gridFeedback()
+            setPressed(k, true)
+            switch k.kind {
+            case .char(let s):
+                let text = display(s)
+                delegate?.gridInsert(text)
+                showBubble(for: k, text: text)
+                if let opts = KeyGridView.accents[s.lowercased()] {
+                    info.longPressTimer = Timer.scheduledTimer(withTimeInterval: 0.42, repeats: false) { [weak self] _ in
+                        guard let self = self, var cur = self.touchesInfo[ObjectIdentifier(t)] else { return }
+                        cur.accentShown = true
+                        self.touchesInfo[ObjectIdentifier(t)] = cur
+                        self.showAccents(for: k, options: opts)
+                    }
+                }
+            case .shift:
+                delegate?.gridShift()
+            case .delete:
+                delegate?.gridDelete()
+                startRepeat()
+            case .page:
+                delegate?.gridPageToggle()
+            case .symbols:
+                delegate?.gridSymbolsToggle()
+            case .space:
+                info.longPressTimer = Timer.scheduledTimer(withTimeInterval: 0.45, repeats: false) { [weak self] _ in
+                    guard let self = self, var cur = self.touchesInfo[ObjectIdentifier(t)] else { return }
+                    cur.trackpad = true
+                    self.touchesInfo[ObjectIdentifier(t)] = cur
+                    self.trackpadOn = true
+                    self.delegate?.gridFeedback()
+                }
+            case .globe, .ret:
+                break
+            }
+            touchesInfo[ObjectIdentifier(t)] = info
+        }
+    }
+
+    override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
+        for t in touches {
+            guard var info = touchesInfo[ObjectIdentifier(t)] else { continue }
+            let p = t.location(in: self)
+            switch info.key.kind {
+            case .char:
+                if info.accentShown, !accentLabels.isEmpty {
+                    let local = p.x - accentStrip.frame.minX - 4
+                    let cellW = accentLabels[0].frame.width
+                    let i = max(0, min(accentLabels.count - 1, Int(local / cellW)))
+                    if i != accentIndex { selectAccent(i) }
+                }
+            case .space:
+                if !info.trackpad && abs(p.x - info.start.x) > 12 {
+                    info.trackpad = true
+                    info.longPressTimer?.invalidate()
+                    trackpadOn = true
+                    info.lastX = p.x
+                }
+                if info.trackpad {
+                    let step: CGFloat = 8
+                    let n = Int((p.x - info.lastX) / step)
+                    if n != 0 {
+                        delegate?.gridMoveCursor(n)
+                        info.lastX += CGFloat(n) * step
+                    }
+                }
+            case .delete:
+                let dx = info.start.x - p.x
+                if dx > 28 {
+                    stopRepeat()
+                    let want = Int((dx - 28) / 34) + 1
+                    while info.swipeDeleted < want {
+                        delegate?.gridDeleteWord()
+                        delegate?.gridFeedback()
+                        info.swipeDeleted += 1
+                    }
+                }
+            default:
+                break
+            }
+            touchesInfo[ObjectIdentifier(t)] = info
+        }
+    }
+
+    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
+        finish(touches, commit: true)
+    }
+
+    override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
+        finish(touches, commit: false)
+    }
+
+    private func finish(_ touches: Set<UITouch>, commit: Bool) {
+        for t in touches {
+            guard let info = touchesInfo.removeValue(forKey: ObjectIdentifier(t)) else { continue }
+            info.longPressTimer?.invalidate()
+            let k = info.key
+            switch k.kind {
+            case .char:
+                if info.accentShown {
+                    if commit, accentIndex > 0, accentIndex < accentOptions.count {
+                        delegate?.gridReplaceLast(with: accentOptions[accentIndex])
+                    }
+                    hideAccents()
+                }
+                hideBubble()
+            case .space:
+                if info.trackpad {
+                    trackpadOn = false
+                } else if commit {
+                    delegate?.gridSpace()
+                }
+            case .ret:
+                if commit { delegate?.gridReturn() }
+            case .globe:
+                if commit { delegate?.gridGlobe() }
+            case .delete:
+                stopRepeat()
+            default:
+                break
+            }
+            setPressed(k, false)
+        }
+    }
+
+    // MARK: Accelerating delete
+
+    private func startRepeat() {
+        stopRepeat()
+        repeatCount = 0
+        repeatTimer = Timer.scheduledTimer(withTimeInterval: 0.42, repeats: false) { [weak self] _ in
+            self?.repeatTick()
+        }
+    }
+
+    private func repeatTick() {
+        repeatCount += 1
+        let wordMode = repeatCount > 14
+        if wordMode { delegate?.gridDeleteWord() } else { delegate?.gridDelete() }
+        let interval: TimeInterval = wordMode ? 0.20 : (repeatCount > 6 ? 0.055 : 0.085)
+        repeatTimer = Timer.scheduledTimer(withTimeInterval: interval, repeats: false) { [weak self] _ in
+            self?.repeatTick()
+        }
+    }
+
+    private func stopRepeat() {
+        repeatTimer?.invalidate()
+        repeatTimer = nil
+    }
+}

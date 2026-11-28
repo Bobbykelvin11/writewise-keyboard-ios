@@ -12,7 +12,7 @@ struct WritingIssue: Identifiable, Hashable {
             }
         }
     }
-    let id = UUID()
+    var id: String { "\(range.location):\(range.length):\(original)>\(replacement)" }
     let kind: Kind
     /// Range in the checked text (UTF-16, NSString based).
     let range: NSRange

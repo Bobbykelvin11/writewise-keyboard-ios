@@ -72,12 +72,8 @@ final class SharedStore {
     var sound: Bool { get { bool("sound", false) } set { defaults.set(newValue, forKey: "sound") } }
     var liveChecks: Bool { get { bool("liveChecks", true) } set { defaults.set(newValue, forKey: "liveChecks") } }
     var toneSuggestions: Bool { get { bool("toneSuggestions", true) } set { defaults.set(newValue, forKey: "toneSuggestions") } }
-    var inKeyboardMic: Bool {
-        get { bool("inKeyboardMic", true) }
-        set { defaults.set(newValue, forKey: "inKeyboardMic"); if newValue { micCrashed = false } }
-    }
-    var micCrashed: Bool { get { bool("micCrashed", false) } set { defaults.set(newValue, forKey: "micCrashed") } }
-    var micAttemptInProgress: Bool { get { bool("micAttempt", false) } set { defaults.set(newValue, forKey: "micAttempt") } }
+    var polishDictation: Bool { get { bool("polishDictation", true) } set { defaults.set(newValue, forKey: "polishDictation") } }
+    var showTone: Bool { get { bool("showTone", true) } set { defaults.set(newValue, forKey: "showTone") } }
 
     var provider: AIProvider {
         get { AIProvider(rawValue: string("provider", "auto")) ?? .auto }
