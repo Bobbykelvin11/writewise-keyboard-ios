@@ -6,6 +6,7 @@ import AVFoundation
 final class AppRouter: ObservableObject {
     @Published var tab = 0
     @Published var autoDictate = false
+    @Published var showDiagnostics = false
 }
 
 @main
@@ -24,6 +25,9 @@ struct WriteWiseApp: App {
                     } else if url.host == "permissions" {
                         router.tab = 0
                         Permissions.request()
+                    } else if url.host == "diagnostics" {
+                        router.tab = 0
+                        router.showDiagnostics = true
                     } else if url.host == "ai" {
                         router.tab = 2
                     }
@@ -68,6 +72,7 @@ struct RootView: View {
 // MARK: Setup
 
 struct SetupView: View {
+    @EnvironmentObject var router: AppRouter
     @State private var tryText = ""
     @State private var permsOK = Permissions.granted
 
@@ -110,6 +115,15 @@ struct SetupView: View {
                     Text("Tip: the Settings page that opens has Keyboards > WriteWise and Allow Full Access.")
                         .font(.footnote).foregroundColor(.secondary)
                 }
+                Section("Voice typing") {
+                    NavigationLink {
+                        MicDiagnosticsView()
+                    } label: {
+                        Label("Mic diagnostics", systemImage: "stethoscope")
+                    }
+                    Text("If the mic in the keyboard doesn't work, open this: it checks Full Access, microphone and speech permission and on-device support, and runs a live test.")
+                        .font(.footnote).foregroundColor(.secondary)
+                }
                 Section("Try it here") {
                     TextField("Type here with the WriteWise keyboard…", text: $tryText, axis: .vertical)
                         .lineLimit(3...8)
@@ -134,6 +148,7 @@ struct SetupView: View {
                 }
             }
             .navigationTitle("WriteWise")
+            .navigationDestination(isPresented: $router.showDiagnostics) { MicDiagnosticsView() }
         }
     }
 }
@@ -163,6 +178,7 @@ final class SettingsModel: ObservableObject {
     @Published var toneSuggestions: Bool { didSet { s.toneSuggestions = toneSuggestions } }
     @Published var polishDictation: Bool { didSet { s.polishDictation = polishDictation } }
     @Published var showTone: Bool { didSet { s.showTone = showTone } }
+    @Published var theme: AppTheme { didSet { s.theme = theme } }
     @Published var provider: AIProvider { didSet { s.provider = provider } }
     @Published var baseURL: String { didSet { s.baseURL = baseURL } }
     @Published var apiKey: String { didSet { s.apiKey = apiKey } }
@@ -180,6 +196,7 @@ final class SettingsModel: ObservableObject {
         toneSuggestions = s.toneSuggestions
         polishDictation = s.polishDictation
         showTone = s.showTone
+        theme = s.theme
         provider = s.provider
         baseURL = s.baseURL
         apiKey = s.apiKey
@@ -226,8 +243,16 @@ struct SettingsView: View {
     var body: some View {
         NavigationStack {
             Form {
+                Section("Look") {
+                    Picker("Keyboard theme", selection: $m.theme) {
+                        ForEach(AppTheme.allCases) { Text($0.title).tag($0) }
+                    }
+                    .pickerStyle(.segmented)
+                    Text("Light is the default. System follows your phone's dark mode.")
+                        .font(.footnote).foregroundColor(.secondary)
+                }
                 Section("Typing") {
-                    Toggle("Autocorrect", isOn: $m.autocorrect)
+                    Toggle("Automatic autocorrect", isOn: $m.autocorrect)
                     Toggle("Auto-capitalization", isOn: $m.autoCapitalize)
                     Toggle("“.” shortcut (double-space)", isOn: $m.doubleSpacePeriod)
                     Toggle("Live grammar & spelling checks", isOn: $m.liveChecks)

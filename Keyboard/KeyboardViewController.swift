@@ -10,8 +10,8 @@ final class KeyboardViewController: UIInputViewController {
     private var totalHeight: NSLayoutConstraint!
 
     static let gridHeight: CGFloat = 216
-    static let toolbarHeight: CGFloat = 46
-    static let promptHeight: CGFloat = 48
+    static let toolbarHeight: CGFloat = 40
+    static let promptHeight: CGFloat = 46
 
     override func viewDidLoad() {
         super.viewDidLoad()
@@ -96,6 +96,7 @@ final class KeyboardViewController: UIInputViewController {
     override func viewWillDisappear(_ animated: Bool) {
         super.viewWillDisappear(animated)
         if model.ui.panel == .dictation { model.cancelDictation() }
+        model.releaseAudio()
     }
 
     override func textDidChange(_ textInput: UITextInput?) {
