@@ -230,8 +230,8 @@ struct PromptBar: View {
     var body: some View {
         HStack(spacing: 6) {
             HStack(spacing: 4) {
-                Image(systemName: ui.promptTarget == .reply ? "arrowshape.turn.up.left.fill" : "sparkles").foregroundColor(Brand.accent)
-                Text(ui.prompt.isEmpty ? (ui.promptTarget == .reply ? "How should I reply? e.g. make it sweeter, ask her out" : "Ask AI to write anything…") : ui.prompt)
+                Image(systemName: ui.promptTarget == .reply ? "arrowshape.turn.up.left.fill" : (ui.promptTarget == .ask ? "bubble.left.and.text.bubble.right.fill" : "sparkles")).foregroundColor(Brand.accent)
+                Text(ui.prompt.isEmpty ? PromptBar.placeholder(ui) : ui.prompt)
                     .foregroundColor(ui.prompt.isEmpty ? pal.subtle : pal.text)
                     .lineLimit(1).truncationMode(.head)
                 BlinkingCaret()
@@ -248,6 +248,19 @@ struct PromptBar: View {
             }.buttonStyle(PressScale())
         }
         .padding(.horizontal, 8)
+    }
+}
+
+extension PromptBar {
+    static func placeholder(_ ui: UIState) -> String {
+        switch ui.promptTarget {
+        case .reply: return "How should I reply? e.g. make it sweeter, ask her out"
+        case .ask: return "Ask AI anything… the answer can be inserted"
+        case .ai:
+            if ui.tab == .ai && ui.replyMode { return "What should the reply say? (optional)" }
+            if ui.tab == .ai { return "What should I write? \(ui.textPrefs.type.title) · \(ui.textPrefs.tone.emoji)" }
+            return "Ask AI to write anything…"
+        }
     }
 }
 
@@ -433,6 +446,11 @@ struct KeyboardSettingsPanel: View {
                         }.pickerStyle(.segmented)
                     }
                     toggle("Bold keys", ui.boldKeys, model.setBoldKeys)
+                    navRow("Feature Order", "Drag to order the AI tools: " + ui.toolOrder.prefix(3).map(\.title).joined(separator: ", ") + "…") {
+                        draftOrder = ui.toolOrder
+                        screen = 3
+                    }
+                    .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(pal.card))
                     ForEach(Array(Pref.groups.enumerated()), id: \.offset) { _, group in
                         VStack(spacing: 0) {
                             ForEach(group, id: \.self) { r in prefRow(r) }
@@ -446,10 +464,33 @@ struct KeyboardSettingsPanel: View {
         .overlay(subScreen)
     }
 
-    @State private var screen = 0      // 0 = main list, 1 = Smart Formatting, 2 = Sound & Haptic Feedback
+    @State private var screen = 0      // 0 = main list, 1 = Smart Formatting, 2 = Sound & Haptic Feedback, 3 = Feature Order
+    @State private var draftOrder: [AITool] = []
 
     @ViewBuilder var subScreen: some View {
-        if screen != 0 {
+        if screen == 3 {
+            VStack(spacing: 4) {
+                HStack {
+                    Button { screen = 0 } label: {
+                        HStack(spacing: 3) {
+                            Image(systemName: "chevron.left").font(.system(size: 15, weight: .semibold))
+                            Text("Feature Order").font(.system(size: 15, weight: .bold))
+                        }.foregroundColor(pal.text)
+                    }.buttonStyle(PressScale())
+                    Spacer()
+                    Button {
+                        model.saveToolOrder(draftOrder)
+                        screen = 0
+                    } label: {
+                        Text("Save").font(.system(size: 15, weight: .bold)).foregroundColor(Brand.accent)
+                    }.buttonStyle(PressScale())
+                }
+                .padding(.horizontal, 8).padding(.top, 8)
+                FeatureOrderList(order: $draftOrder)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+            .background(pal.background)
+        } else if screen != 0 {
             VStack(spacing: 8) {
                 HStack {
                     Button { screen = 0 } label: {
@@ -646,43 +687,139 @@ struct AssistantPanel: View {
                     Image(systemName: "xmark.circle.fill").font(.system(size: 22)).foregroundColor(pal.subtle)
                 }.buttonStyle(PressScale())
             }
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 6) {
-                    ForEach(ui.tab == .rewrite ? WriteAction.toneSet : WriteAction.aiQuick) { a in
-                        let on = ui.lastAction == a && (ui.busy || ui.result != nil)
-                        Button { model.run(a) } label: {
-                            Label(a.title, systemImage: a.icon)
-                                .font(.system(size: 13, weight: .semibold))
-                                .padding(.horizontal, 10).padding(.vertical, 7)
-                                .background(Capsule().fill(on ? Brand.accent : pal.card))
-                                .foregroundColor(on ? .white : pal.text)
-                        }.buttonStyle(PressScale())
+            if ui.tab == .ai {
+                aiTab
+            } else {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        ForEach(WriteAction.toneSet) { a in actionChip(a) }
                     }
                 }
-            }
-            if ui.tab == .ai {
-                HStack(spacing: 6) {
-                    Button { model.setPromptFocused(true) } label: {
-                        HStack {
-                            Image(systemName: "sparkles").foregroundColor(Brand.accent)
-                            Text(ui.prompt.isEmpty ? "Ask AI to write anything…" : ui.prompt)
-                                .foregroundColor(ui.prompt.isEmpty ? pal.subtle : pal.text).lineLimit(1)
-                            Spacer()
-                        }
-                        .font(.system(size: 14))
-                        .padding(.horizontal, 10).frame(height: 34)
-                        .background(RoundedRectangle(cornerRadius: 17).fill(pal.card))
-                    }.buttonStyle(.plain)
-                    Button { model.run(.compose) } label: {
-                        Image(systemName: "arrow.up.circle.fill").font(.system(size: 28)).foregroundColor(Brand.accent)
-                    }.buttonStyle(PressScale())
+                if ui.result == nil && !ui.busy {
+                    ToneLine(model: model, tone: ui.tone, pal: pal)
                 }
-            } else if ui.result == nil && !ui.busy {
-                ToneLine(model: model, tone: ui.tone, pal: pal)
             }
             resultArea.frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .padding(8)
+        .overlay(alignment: .bottom) {
+            if ui.showTextPrefs && ui.tab == .ai { textPrefsSheet.transition(.move(edge: .bottom)) }
+        }
+        .animation(.spring(response: 0.3, dampingFraction: 0.9), value: ui.showTextPrefs)
+    }
+
+    func actionChip(_ a: WriteAction) -> some View {
+        let on = ui.lastAction == a && (ui.busy || ui.result != nil)
+        return Button { model.run(a) } label: {
+            Label(a.title, systemImage: a.icon)
+                .font(.system(size: 13, weight: .semibold))
+                .padding(.horizontal, 10).padding(.vertical, 7)
+                .background(Capsule().fill(on ? Brand.accent : pal.card))
+                .foregroundColor(on ? .white : pal.text)
+        }.buttonStyle(PressScale())
+    }
+
+    func chip(_ title: String, icon: String?, on: Bool, _ action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 4) {
+                if let i = icon { Image(systemName: i) }
+                Text(title)
+            }
+            .font(.system(size: 13, weight: .semibold))
+            .padding(.horizontal, 10).padding(.vertical, 7)
+            .background(Capsule().fill(on ? Brand.accent : pal.card))
+            .foregroundColor(on ? .white : pal.text)
+        }.buttonStyle(PressScale())
+    }
+
+    /// AI Write tab: Write | Reply + Text Preferences, the AI tools in your Feature Order, then the prompt.
+    @ViewBuilder var aiTab: some View {
+        HStack(spacing: 6) {
+            WriteReplyPill(isReply: Binding(get: { ui.replyMode }, set: { model.setReplyMode($0) }), track: pal.card, text: pal.text)
+            Spacer(minLength: 4)
+            Button(action: model.toggleTextPrefs) {
+                HStack(spacing: 4) {
+                    Text(ui.textPrefs.tone.emoji)
+                    Text("Text Preferences").lineLimit(1)
+                    Image(systemName: "slider.horizontal.3")
+                }
+                .font(.system(size: 12, weight: .semibold))
+                .padding(.horizontal, 9).padding(.vertical, 6)
+                .background(Capsule().fill(ui.showTextPrefs ? Brand.accentSoft : pal.card))
+                .overlay(Capsule().stroke(ui.showTextPrefs ? Brand.accent : Color.clear, lineWidth: 1))
+                .foregroundColor(pal.text)
+            }.buttonStyle(PressScale())
+        }
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 6) {
+                ForEach(ui.toolOrder) { t in
+                    chip(t.title, icon: t.icon, on: ui.activeTool == t && (ui.busy || ui.result != nil || ui.toolPicker != .none || !ui.synonymResults.isEmpty)) { model.useTool(t) }
+                }
+                Rectangle().fill(pal.subtle.opacity(0.4)).frame(width: 1, height: 22)
+                ForEach(WriteAction.aiQuick) { a in actionChip(a) }
+            }
+        }
+        if ui.toolPicker == .tone {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    ForEach(WritingTone.allCases) { t in chip("\(t.emoji) \(t.title)", icon: nil, on: false) { model.changeTone(t) } }
+                }
+            }
+        } else if ui.toolPicker == .translate {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    ForEach(Languages.all, id: \.self) { l in chip(l, icon: nil, on: l == ui.translateLanguage) { model.translate(to: l) } }
+                }
+            }
+        } else if !ui.synonymResults.isEmpty {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    Text("“\(ui.synonymWord)” →").font(.system(size: 12, weight: .semibold)).foregroundColor(pal.subtle)
+                    ForEach(ui.synonymResults, id: \.self) { w in chip(w, icon: nil, on: false) { model.chooseSynonym(w) } }
+                }
+            }
+        } else {
+            HStack(spacing: 6) {
+                Button { model.setPromptFocused(true) } label: {
+                    HStack {
+                        Image(systemName: ui.replyMode ? "arrowshape.turn.up.left.fill" : "sparkles").foregroundColor(Brand.accent)
+                        Text(ui.prompt.isEmpty ? (ui.replyMode ? "Reply to the copied message (optional: what to say)" : "What should I write? e.g. ask for Friday off") : ui.prompt)
+                            .foregroundColor(ui.prompt.isEmpty ? pal.subtle : pal.text).lineLimit(1)
+                        Spacer()
+                    }
+                    .font(.system(size: 14))
+                    .padding(.horizontal, 10).frame(height: 34)
+                    .background(RoundedRectangle(cornerRadius: 17).fill(pal.card))
+                }.buttonStyle(.plain)
+                Button {
+                    let p = ui.prompt.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if ui.replyMode { model.replyWithPrefs(instruction: p) }
+                    else if p.isEmpty { model.setPromptFocused(true) }
+                    else { model.writeWithPrefs(p) }
+                } label: {
+                    Image(systemName: "arrow.up.circle.fill").font(.system(size: 28)).foregroundColor(Brand.accent)
+                }.buttonStyle(PressScale())
+            }
+        }
+    }
+
+    var textPrefsSheet: some View {
+        VStack(spacing: 8) {
+            HStack {
+                Text("Text Preferences").font(.system(size: 15, weight: .bold)).foregroundColor(pal.text)
+                Spacer()
+                Button(action: model.toggleTextPrefs) {
+                    Text("Done").font(.system(size: 14, weight: .semibold)).foregroundColor(Brand.accent)
+                }.buttonStyle(PressScale())
+            }
+            ScrollView(showsIndicators: false) {
+                TextPrefsForm(prefs: Binding(get: { ui.textPrefs }, set: { model.setTextPrefs($0) }), showType: true, text: pal.text, card: pal.card)
+            }
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        .background(RoundedRectangle(cornerRadius: 16, style: .continuous).fill(pal.background).shadow(color: pal.cardShadow, radius: 8, y: -2))
+        .padding(.top, 6)
     }
 
     @ViewBuilder var resultArea: some View {
@@ -713,7 +850,9 @@ struct AssistantPanel: View {
             VStack(spacing: 4) {
                 Text(ui.tab == .rewrite
                      ? "Rewrites the text in this box. Select text first to change only that part."
-                     : "Write a reply uses the text here (or what you copied). Compose writes from your prompt.")
+                     : (ui.replyMode
+                        ? "Reply answers the message you copied, using your Text Preferences."
+                        : "Pick an AI tool, or type what to write. Uses your Text Preferences."))
                     .font(.system(size: 12)).foregroundColor(pal.subtle).multilineTextAlignment(.center)
                 Text("Engine: \(AIService.engineSummary(allowNetwork: ui.fullAccess))")
                     .font(.system(size: 11, weight: .semibold)).foregroundColor(Brand.accent)

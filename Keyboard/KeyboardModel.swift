@@ -2,7 +2,9 @@ import UIKit
 import SwiftUI
 
 enum KBPanel: Equatable { case none, issues, assistant, dictation, reply, settings }
-enum PromptTarget: Equatable { case ai, reply }
+enum PromptTarget: Equatable { case ai, reply, ask }
+/// Extra chip row under the AI tools (Tone Changer tones, Translate languages).
+enum ToolPicker: Equatable { case none, tone, translate }
 
 struct ReplyCard: Identifiable, Equatable {
     let id: String
@@ -61,6 +63,16 @@ final class UIState: ObservableObject {
     /// Slot holding a Smart Formatting result (math, units, phone, date).
     @Published var smartIndex: Int?
     @Published var barKind: BarKind = .normal
+    // v1.8 AI tools (Feature Order) + Write | Reply with Text Preferences
+    @Published var toolOrder: [AITool] = AITool.allCases
+    @Published var replyMode = false
+    @Published var textPrefs = TextPrefs()
+    @Published var showTextPrefs = false
+    @Published var toolPicker: ToolPicker = .none
+    @Published var translateLanguage = "Spanish"
+    @Published var synonymWord = ""
+    @Published var synonymResults: [String] = []
+    @Published var activeTool: AITool?
 }
 
 /// What the suggestion bar is showing besides normal predictions.
@@ -157,6 +169,9 @@ final class KeyboardModel: KeyGridDelegate, EmojiPanelDelegate {
         applyLook()
         ui.replyStyles = store.replyStyleIDs
         ui.convoCount = store.conversation.count
+        ui.toolOrder = store.toolOrder
+        ui.textPrefs = store.textPrefs
+        ui.translateLanguage = store.translateLanguage
         haptic.prepare()
         store.reloadPersonalWords()                            // the app may have edited the list
         loadPersonalization()
@@ -1186,6 +1201,16 @@ final class KeyboardModel: KeyGridDelegate, EmojiPanelDelegate {
     /// Return / send in the prompt bar: AI Write, or the AI Reply instruction.
     func submitPrompt() {
         let p = ui.prompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        if ui.promptTarget == .ask {
+            setPromptFocused(false)
+            if !p.isEmpty { askAI(p) }
+            return
+        }
+        if ui.promptTarget == .ai && ui.tab == .ai {
+            setPromptFocused(false)
+            if ui.replyMode { replyWithPrefs(instruction: p) } else if !p.isEmpty { writeWithPrefs(p) }
+            return
+        }
         if ui.promptTarget == .reply {
             ui.replyInstruction = p
             ui.prompt = ""
@@ -1206,6 +1231,10 @@ final class KeyboardModel: KeyGridDelegate, EmojiPanelDelegate {
 
     func setPromptFocused(_ on: Bool) {
         if !on && ui.promptTarget == .reply {
+            ui.promptTarget = .ai
+            ui.prompt = ""
+        }
+        if !on && ui.promptTarget == .ask {
             ui.promptTarget = .ai
             ui.prompt = ""
         }
@@ -1260,6 +1289,8 @@ final class KeyboardModel: KeyGridDelegate, EmojiPanelDelegate {
         gridFeedback()
         if ui.panel != .assistant { ui.tab = WriteAction.toneSet.contains(action) ? .rewrite : .ai; setPanel(.assistant) }
         ui.lastAction = action
+        lastTask = nil
+        ui.activeTool = nil
         let text = targetText(for: action).trimmingCharacters(in: .whitespacesAndNewlines)
         if action.needsText && text.isEmpty {
             ui.errorText = action == .reply
@@ -1299,7 +1330,215 @@ final class KeyboardModel: KeyGridDelegate, EmojiPanelDelegate {
         }
     }
 
-    func retry() { if let a = ui.lastAction { run(a) } }
+    func retry() {
+        if let t = lastTask { runTask(t, tool: ui.activeTool); return }
+        if let a = ui.lastAction { run(a) }
+    }
+
+    // MARK: AI tools (order set on the Feature Order screen)
+
+    private var lastTask: AITask?
+
+    func saveToolOrder(_ order: [AITool]) {
+        ui.toolOrder = order
+        store.toolOrder = order
+    }
+
+    func setTextPrefs(_ p: TextPrefs) {
+        guard p != ui.textPrefs else { return }
+        ui.textPrefs = p
+        store.textPrefs = p
+    }
+
+    func setReplyMode(_ on: Bool) {
+        gridFeedback()
+        ui.replyMode = on
+        ui.errorText = nil
+        if ui.promptTarget == .ask { ui.promptTarget = .ai; ui.prompt = "" }
+    }
+
+    func toggleTextPrefs() {
+        gridFeedback()
+        if ui.promptFocused { setPromptFocused(false) }
+        ui.showTextPrefs.toggle()
+    }
+
+    /// Text the tools work on: the selection, else everything in the field.
+    private func toolText() -> String {
+        targetText(for: .improve).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    func useTool(_ t: AITool) {
+        gridFeedback()
+        ui.errorText = nil
+        ui.synonymResults = []
+        switch t {
+        case .reply:
+            ui.toolPicker = .none
+            openReply()
+        case .toneChanger:
+            ui.toolPicker = ui.toolPicker == .tone ? .none : .tone
+            ui.activeTool = ui.toolPicker == .tone ? t : nil
+        case .translate:
+            ui.toolPicker = ui.toolPicker == .translate ? .none : .translate
+            ui.activeTool = ui.toolPicker == .translate ? t : nil
+        case .askAI:
+            ui.toolPicker = .none
+            ui.activeTool = t
+            ui.promptTarget = .ask
+            ui.prompt = ""
+            setPromptFocused(true)
+        case .continueText:
+            ui.toolPicker = .none
+            let before = (proxy?.selectedText).flatMap { $0.isEmpty ? nil : $0 } ?? (proxy?.documentContextBeforeInput ?? "")
+            let x = before.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !x.isEmpty else { ui.errorText = "Type something first, then tap Continue Text."; return }
+            runTask(.continueText(String(x.suffix(1500))), tool: t)
+        case .checkGrammar:
+            ui.toolPicker = .none
+            let x = toolText()
+            guard !x.isEmpty else { ui.errorText = "Type or select some text first."; return }
+            runTask(.checkGrammar(x), tool: t)
+        case .paraphrase:
+            ui.toolPicker = .none
+            let x = toolText()
+            guard !x.isEmpty else { ui.errorText = "Type or select some text first."; return }
+            runTask(.paraphrase(x), tool: t)
+        case .findSynonyms:
+            ui.toolPicker = .none
+            findSynonyms()
+        }
+    }
+
+    func changeTone(_ tone: WritingTone) {
+        gridFeedback()
+        let x = toolText()
+        guard !x.isEmpty else { ui.errorText = "Type or select some text first."; return }
+        runTask(.tone(tone, text: x), tool: .toneChanger)
+    }
+
+    func translate(to lang: String) {
+        gridFeedback()
+        ui.translateLanguage = lang
+        store.translateLanguage = lang
+        let x = toolText()
+        guard !x.isEmpty else { ui.errorText = "Type or select some text first."; return }
+        runTask(.translate(x, language: lang), tool: .translate)
+    }
+
+    func askAI(_ q: String) {
+        runTask(.ask(question: q, context: String(toolText().suffix(1000))), tool: .askAI)
+    }
+
+    /// Write mode: generate from the prompt using Text Preferences.
+    func writeWithPrefs(_ prompt: String) {
+        runTask(.write(prompt: prompt, prefs: ui.textPrefs), tool: nil)
+    }
+
+    /// Reply mode: answer the copied message (or the text in the field) using Text Preferences.
+    func replyWithPrefs(instruction: String) {
+        let src = replySourceText()
+        guard !src.text.isEmpty else {
+            ui.errorText = controller?.hasFullAccess == true
+                ? "Copy the message you want to answer (long-press it > Copy), then tap ↑."
+                : "Turn on Allow Full Access so WriteWise can read the message you copy, or type the message here."
+            return
+        }
+        if src.from == "copied message" { store.remember("them", src.text) }
+        runTask(.reply(message: String(src.text.suffix(2000)), prefs: ui.textPrefs, instruction: instruction), tool: nil)
+    }
+
+    /// The word the synonym tool works on: the selection, the word at the cursor, or the word just typed.
+    private func synonymTarget() -> (word: String, deleteCount: Int, isSelection: Bool)? {
+        guard let p = proxy else { return nil }
+        if let sel = p.selectedText?.trimmingCharacters(in: .whitespacesAndNewlines), !sel.isEmpty, !sel.contains(" ") {
+            return (sel, 0, true)
+        }
+        let before = p.documentContextBeforeInput ?? ""
+        var trailingSpace = 0
+        var chars = Array(before)
+        while let l = chars.last, l == " " { chars.removeLast(); trailingSpace += 1 }
+        var word = ""
+        while let l = chars.last, l.isLetter || l == "'" { word.insert(l, at: word.startIndex); chars.removeLast() }
+        guard !word.isEmpty, trailingSpace <= 1 else { return nil }
+        return (word, word.count + trailingSpace, false)
+    }
+
+    private func findSynonyms() {
+        guard let t = synonymTarget() else {
+            ui.errorText = "Type or select a word, then tap Find Synonyms."
+            return
+        }
+        ui.activeTool = .findSynonyms
+        ui.synonymWord = t.word
+        ui.result = nil
+        let local = Thesaurus.shared.synonyms(for: t.word, limit: 8)
+        if !local.isEmpty { ui.synonymResults = local; return }
+        // not in the offline thesaurus: ask the AI (same engine chain)
+        ui.busy = true
+        let state = ui
+        let allow = controller?.hasFullAccess ?? false
+        let word = t.word
+        let sentence = String((proxy?.documentContextBeforeInput ?? "").suffix(200))
+        Task {
+            let out = try? await AIService.runTask(.synonyms(word: word, sentence: sentence), allowNetwork: allow)
+            await MainActor.run {
+                state.busy = false
+                let list = out.map { AITask.parseSynonyms($0.text, excluding: word) } ?? []
+                if list.isEmpty { state.errorText = "No synonyms found for “\(word)”." } else { state.synonymResults = list }
+            }
+        }
+    }
+
+    func chooseSynonym(_ s: String) {
+        gridFeedback()
+        guard let p = proxy, let t = synonymTarget(), t.word == ui.synonymWord else { ui.synonymResults = []; return }
+        var out = s
+        if let f = t.word.first, f.isUppercase { out = s.prefix(1).uppercased() + s.dropFirst() }
+        if t.isSelection {
+            p.insertText(out)
+        } else {
+            let hadSpace = t.deleteCount > t.word.count
+            for _ in 0..<t.deleteCount { p.deleteBackward() }
+            p.insertText(hadSpace ? out + " " : out)
+        }
+        ui.synonymResults = []
+        ui.synonymWord = out
+        syncContext()
+        scheduleCheck()
+    }
+
+    func runTask(_ task: AITask, tool: AITool?) {
+        if ui.panel != .assistant { ui.tab = .ai; setPanel(.assistant) }
+        lastTask = task
+        ui.lastAction = nil
+        ui.activeTool = tool
+        ui.busy = true
+        ui.errorText = nil
+        ui.result = nil
+        ui.showTextPrefs = false
+        if ui.promptFocused { setPromptFocused(false) }
+        let allow = controller?.hasFullAccess ?? false
+        let state = ui
+        Task {
+            do {
+                let out = try await AIService.runTask(task, allowNetwork: allow)
+                await MainActor.run {
+                    withAnimation(.spring(response: 0.35, dampingFraction: 0.85)) {
+                        state.result = out.text
+                        state.resultEngine = out.engine
+                        state.busy = false
+                    }
+                }
+            } catch {
+                let msg = error.localizedDescription
+                await MainActor.run {
+                    state.errorText = msg
+                    state.busy = false
+                }
+            }
+        }
+    }
 
     func insertResult() {
         gridFeedback()
