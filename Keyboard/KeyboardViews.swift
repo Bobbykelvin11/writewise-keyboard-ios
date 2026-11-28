@@ -16,11 +16,12 @@ struct Palette {
 struct TopBarView: View {
     let model: KeyboardModel
     @ObservedObject var ui: UIState
+    @ObservedObject var dict: DictationState
 
     var body: some View {
         let pal = Palette(dark: ui.isDark)
         VStack(spacing: 0) {
-            ToolbarView(model: model, ui: ui, pal: pal)
+            ToolbarView(model: model, ui: ui, dict: dict, pal: pal)
                 .frame(height: KeyboardViewController.toolbarHeight)
             if ui.promptFocused {
                 PromptBar(model: model, ui: ui, pal: pal)
@@ -36,7 +37,16 @@ struct TopBarView: View {
 struct ToolbarView: View {
     let model: KeyboardModel
     @ObservedObject var ui: UIState
+    @ObservedObject var dict: DictationState
     let pal: Palette
+    @State private var micPulse = false
+
+    /// In-keyboard recording (not the error / fallback state).
+    var recording: Bool {
+        if ui.panel != .dictation { return false }
+        if case .error = dict.phase { return false }
+        return true
+    }
 
     var worstColor: Color {
         if ui.issues.contains(where: { $0.kind == .spelling }) { return WritingIssue.Kind.spelling.color }
@@ -45,41 +55,63 @@ struct ToolbarView: View {
     }
 
     var body: some View {
-        // Grammarly layout, mirrored: mic then sparkle on the left, predictions in the middle, logo menu on the right.
-        HStack(spacing: 6) {
-            micButton
-            sparkleButton
-            center
-                .frame(maxWidth: .infinity)
-                .clipped()
+        // Grammarly order: logo menu on the left, predictions in the middle, sparkle then mic on the right.
+        HStack(spacing: 8) {
             badge
                 .onTapGesture { model.toggleAIMenu() }
                 .onLongPressGesture(minimumDuration: 0.4, perform: { model.openSettings() })
+            center
+                .frame(maxWidth: .infinity)
+                .clipped()
+            sparkleButton
+            micButton
         }
-        .padding(.horizontal, 6)
+        .padding(.horizontal, 8)
+        .onChange(of: recording) { on in
+            micPulse = false
+            if on { DispatchQueue.main.async { micPulse = true } }
+        }
+        .onAppear { if recording { micPulse = true } }
     }
 
-    /// White circular mic — opens WriteWise Dictate (iOS has no system mic API for third-party keyboards).
+    /// White circular mic — starts in-keyboard voice typing. Pulses red while recording; tap again to stop.
     var micButton: some View {
-        Button(action: model.micHandoff) {
-            Image(systemName: ui.panel == .dictation ? "checkmark" : "mic.fill")
-                .font(.system(size: 14, weight: .bold))
-                .foregroundColor(Color(white: 0.12))
-                .frame(width: 30, height: 30)
-                .background(Circle().fill(Color.white).shadow(color: pal.cardShadow, radius: 0.5, y: 0.5))
-                .overlay(Circle().stroke(Color(white: 0.85), lineWidth: ui.isDark ? 0 : 0.5))
+        Button(action: model.micTapped) {
+            ZStack {
+                if recording {
+                    Circle()
+                        .stroke(Color.red.opacity(0.55), lineWidth: 3)
+                        .frame(width: 42, height: 42)
+                        .scaleEffect(micPulse ? 1.28 : 1.0)
+                        .opacity(micPulse ? 0.2 : 0.9)
+                }
+                Image(systemName: recording ? "stop.fill" : "mic.fill")
+                    .font(.system(size: 20, weight: .bold))
+                    .foregroundColor(recording ? .white : Color(white: 0.12))
+                    .frame(width: 42, height: 42)
+                    .background(
+                        Circle()
+                            .fill(recording ? Color.red : Color.white)
+                            .shadow(color: pal.cardShadow, radius: 0.5, y: 0.5)
+                    )
+                    .overlay(Circle().stroke(recording ? Color.clear : Color(white: 0.85), lineWidth: ui.isDark ? 0 : 0.5))
+                    .scaleEffect(recording ? 1 + dict.level * 0.12 : 1)
+            }
+            .frame(width: 44, height: 44)
+            .animation(recording ? .easeInOut(duration: 0.75).repeatForever(autoreverses: true) : .default, value: micPulse)
+            .animation(.spring(response: 0.18, dampingFraction: 0.6), value: dict.level)
         }
         .buttonStyle(PressScale())
-        .accessibilityLabel("Dictate")
+        .accessibilityLabel(recording ? "Stop dictation" : "Dictate")
     }
 
     /// Grey circular sparkle — summarize the copied / selected message, or improve a draft.
     var sparkleButton: some View {
         Button(action: model.openSummary) {
             Image(systemName: "sparkles")
-                .font(.system(size: 14, weight: .bold))
+                .font(.system(size: 20, weight: .bold))
                 .foregroundColor(.white)
-                .frame(width: 30, height: 30)
+                .frame(width: 42, height: 42)
                 .background(Circle().fill(Color(white: ui.isDark ? 0.42 : 0.62)).shadow(color: pal.cardShadow, radius: 0.5, y: 0.5))
         }
         .buttonStyle(PressScale())
@@ -88,10 +120,10 @@ struct ToolbarView: View {
 
     var badge: some View {
         ZStack(alignment: .topTrailing) {
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
+            RoundedRectangle(cornerRadius: 11, style: .continuous)
                 .fill(Brand.accent)
-                .frame(width: 30, height: 30)
-                .overlay(Text("W").font(.system(size: 16, weight: .heavy, design: .rounded)).foregroundColor(.white))
+                .frame(width: 42, height: 42)
+                .overlay(Text("W").font(.system(size: 22, weight: .heavy, design: .rounded)).foregroundColor(.white))
                 .shadow(color: pal.cardShadow, radius: 0.5, y: 0.5)
             if ui.issues.isEmpty {
                 Group {
@@ -102,7 +134,7 @@ struct ToolbarView: View {
                     }
                 }
                 .background(Circle().fill(pal.background).padding(-1))
-                .offset(x: 5, y: -4)
+                .offset(x: 6, y: -5)
                 .transition(.scale.combined(with: .opacity))
             } else {
                 Text("\(ui.issues.count)")
@@ -111,12 +143,22 @@ struct ToolbarView: View {
                     .padding(.horizontal, 5).padding(.vertical, 1)
                     .background(Capsule().fill(worstColor))
                     .overlay(Capsule().stroke(pal.background, lineWidth: 1.5))
-                    .offset(x: 6, y: -4)
+                    .offset(x: 7, y: -5)
                     .transition(.scale.combined(with: .opacity))
                     .id(ui.issues.count)
             }
         }
         .animation(.spring(response: 0.3, dampingFraction: 0.7), value: ui.issues.count)
+    }
+
+    var dictationBarText: String {
+        if !dict.transcript.isEmpty { return dict.transcript }
+        switch dict.phase {
+        case .starting: return "Starting the microphone…"
+        case .listening: return "Listening… tap the mic to stop"
+        case .finishing: return "Finishing…"
+        case .error(let e): return e.message
+        }
     }
 
     @ViewBuilder var center: some View {
@@ -125,7 +167,19 @@ struct ToolbarView: View {
                 .lineLimit(2).multilineTextAlignment(.center)
                 .transition(.opacity)
         } else if ui.panel == .dictation {
-            Text("Voice typing").font(.system(size: 14, weight: .semibold)).foregroundColor(pal.subtle)
+            HStack(spacing: 8) {
+                if recording {
+                    Circle().fill(Color.red).frame(width: 8, height: 8)
+                        .scaleEffect(micPulse ? 1.25 : 0.85)
+                        .opacity(micPulse ? 1 : 0.45)
+                }
+                Text(dictationBarText)
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundColor(dict.transcript.isEmpty ? pal.subtle : pal.text)
+                    .lineLimit(1)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .accessibilityLabel("Live dictation")
         } else if let f = ui.flashWord {
             // the word just corrected while typing, flashed green
             HStack(spacing: 5) {
@@ -133,7 +187,7 @@ struct ToolbarView: View {
                 Text(f).font(.system(size: 16, weight: .semibold)).lineLimit(1)
             }
             .foregroundColor(.white)
-            .padding(.horizontal, 12).frame(height: 30)
+            .padding(.horizontal, 12).frame(height: 36)
             .background(Capsule().fill(Brand.accent))
             .transition(.scale(scale: 0.85).combined(with: .opacity))
         } else {
@@ -148,13 +202,13 @@ struct ToolbarView: View {
                 let preds = (ui.issues.isEmpty || ui.panel != .none || ui.correctionIndex != nil) ? shown : Array(shown.prefix(2))
                 ForEach(Array(preds.enumerated()), id: \.offset) { idx, w in
                     let isFix = ui.correctionIndex == idx || ui.smartIndex == idx
-                    if idx > 0 { Rectangle().fill(pal.subtle.opacity(0.25)).frame(width: 0.5, height: 20) }
+                    if idx > 0 { Rectangle().fill(pal.subtle.opacity(0.25)).frame(width: 0.5, height: 24) }
                     Button { model.choosePrediction(w) } label: {
                         chipText(w, idx: idx, isFix: isFix)
-                            .font(.system(size: 16, weight: isFix ? .semibold : .regular))
+                            .font(.system(size: 17, weight: isFix ? .bold : .semibold))
                             .lineLimit(1)
                             .padding(.horizontal, 6)
-                            .frame(maxWidth: .infinity, minHeight: 32)
+                            .frame(maxWidth: .infinity, minHeight: 38)
                             .background(
                                 RoundedRectangle(cornerRadius: 8, style: .continuous)
                                     .fill(isFix ? Brand.accentSoft : Color.clear)
@@ -344,22 +398,22 @@ struct ReplyPanel: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 6) {
-                Image(systemName: "sparkles").font(.system(size: 13, weight: .bold)).foregroundColor(Brand.accent)
-                Image(systemName: "arrowshape.turn.up.left.fill").font(.system(size: 13, weight: .bold)).foregroundColor(Brand.accent)
+                Image(systemName: "sparkles").font(.system(size: 16, weight: .bold)).foregroundColor(Brand.accent)
+                Image(systemName: "arrowshape.turn.up.left.fill").font(.system(size: 16, weight: .bold)).foregroundColor(Brand.accent)
                 Text(ui.replySource.isEmpty ? "AI Reply" : "Replying to: “\(ui.replySource)”")
-                    .font(.system(size: 12, weight: .medium)).foregroundColor(pal.subtle).lineLimit(1)
+                    .font(.system(size: 14, weight: .semibold)).foregroundColor(pal.subtle).lineLimit(1)
                 Spacer(minLength: 4)
                 Button(action: model.generateReplies) {
                     Label("Regenerate", systemImage: "arrow.clockwise")
-                        .font(.system(size: 12, weight: .semibold))
-                        .padding(.horizontal, 9).padding(.vertical, 5)
+                        .font(.system(size: 15, weight: .bold))
+                        .padding(.horizontal, 11).padding(.vertical, 7)
                         .background(Capsule().fill(Brand.accent.opacity(0.14)))
                         .foregroundColor(Brand.accent)
                 }
                 .buttonStyle(PressScale())
                 .disabled(ui.replyBusy || ui.replyBlendIDs.isEmpty)
                 Button(action: model.closePanel) {
-                    Image(systemName: "xmark.circle.fill").font(.system(size: 20)).foregroundColor(pal.subtle)
+                    Image(systemName: "xmark.circle.fill").font(.system(size: 24)).foregroundColor(pal.subtle)
                 }.buttonStyle(PressScale())
             }
             ScrollView(.horizontal, showsIndicators: false) {
@@ -367,14 +421,14 @@ struct ReplyPanel: View {
                     Button(action: model.editReplyInstruction) {
                         Label(ui.replyInstruction.isEmpty ? "Tell AI how…" : ui.replyInstruction, systemImage: "pencil")
                             .lineLimit(1)
-                            .font(.system(size: 12, weight: .semibold))
-                            .padding(.horizontal, 9).padding(.vertical, 5)
+                            .font(.system(size: 15, weight: .bold))
+                            .padding(.horizontal, 11).padding(.vertical, 7)
                             .background(Capsule().fill(ui.replyInstruction.isEmpty ? pal.card : Brand.accent.opacity(0.18)))
                             .foregroundColor(ui.replyInstruction.isEmpty ? pal.text : Brand.accent)
                     }.buttonStyle(PressScale())
                     if !ui.replyInstruction.isEmpty {
                         Button(action: model.clearReplyInstruction) {
-                            Image(systemName: "xmark").font(.system(size: 10, weight: .bold)).foregroundColor(pal.subtle)
+                            Image(systemName: "xmark").font(.system(size: 12, weight: .bold)).foregroundColor(pal.subtle)
                                 .padding(6).background(Circle().fill(pal.card))
                         }.buttonStyle(PressScale())
                     }
@@ -382,10 +436,10 @@ struct ReplyPanel: View {
                         let on = ui.replyBlendIDs.contains(s.id)
                         Button { model.toggleBlendStyle(s.id) } label: {
                             HStack(spacing: 3) {
-                                Image(systemName: s.icon).font(.system(size: 10, weight: .bold))
-                                Text(s.title).font(.system(size: 12, weight: .semibold))
+                                Image(systemName: s.icon).font(.system(size: 13, weight: .bold))
+                                Text(s.title).font(.system(size: 15, weight: .bold))
                             }
-                            .padding(.horizontal, 9).padding(.vertical, 5)
+                            .padding(.horizontal, 11).padding(.vertical, 7)
                             .background(Capsule().fill(on ? Brand.accent : pal.card))
                             .foregroundColor(on ? .white : pal.text)
                         }.buttonStyle(PressScale())
@@ -393,8 +447,8 @@ struct ReplyPanel: View {
                     if ui.convoCount > 0 {
                         Button(action: model.clearConversation) {
                             Label("Clear chat (\(ui.convoCount))", systemImage: "trash")
-                                .font(.system(size: 12, weight: .semibold))
-                                .padding(.horizontal, 9).padding(.vertical, 5)
+                                .font(.system(size: 15, weight: .bold))
+                                .padding(.horizontal, 11).padding(.vertical, 7)
                                 .background(Capsule().fill(pal.card))
                                 .foregroundColor(pal.subtle)
                         }.buttonStyle(PressScale())
@@ -407,10 +461,10 @@ struct ReplyPanel: View {
                         let on = ui.replyActiveTool == t && (ui.replyToolBusy || ui.replyPicker != .none || !ui.replySynonymResults.isEmpty)
                         Button { model.useReplyTool(t) } label: {
                             HStack(spacing: 4) {
-                                Image(systemName: t.icon).font(.system(size: 11, weight: .bold)).foregroundColor(on ? .white : Brand.accent)
-                                Text(t.title).font(.system(size: 12, weight: .semibold))
+                                Image(systemName: t.icon).font(.system(size: 14, weight: .bold)).foregroundColor(on ? .white : Brand.accent)
+                                Text(t.title).font(.system(size: 15, weight: .bold))
                             }
-                            .padding(.horizontal, 9).padding(.vertical, 5)
+                            .padding(.horizontal, 11).padding(.vertical, 7)
                             .background(Capsule().fill(on ? Brand.accent : pal.card))
                             .foregroundColor(on ? .white : pal.text)
                         }.buttonStyle(PressScale()).disabled(ui.replyBusy)
@@ -423,8 +477,8 @@ struct ReplyPanel: View {
                         ForEach(WritingTone.allCases) { t in
                             Button { model.changeReplyTone(t) } label: {
                                 Text("\(t.emoji) \(t.title)")
-                                    .font(.system(size: 12, weight: .semibold))
-                                    .padding(.horizontal, 9).padding(.vertical, 5)
+                                    .font(.system(size: 15, weight: .bold))
+                                    .padding(.horizontal, 11).padding(.vertical, 7)
                                     .background(Capsule().fill(pal.card))
                                     .foregroundColor(pal.text)
                             }.buttonStyle(PressScale()).disabled(ui.replyToolBusy)
@@ -438,8 +492,8 @@ struct ReplyPanel: View {
                             let on = l == ui.translateLanguage
                             Button { model.translateReply(to: l) } label: {
                                 Text(l)
-                                    .font(.system(size: 12, weight: .semibold))
-                                    .padding(.horizontal, 9).padding(.vertical, 5)
+                                    .font(.system(size: 15, weight: .bold))
+                                    .padding(.horizontal, 11).padding(.vertical, 7)
                                     .background(Capsule().fill(on ? Brand.accent : pal.card))
                                     .foregroundColor(on ? .white : pal.text)
                             }.buttonStyle(PressScale()).disabled(ui.replyToolBusy)
@@ -449,12 +503,12 @@ struct ReplyPanel: View {
             } else if !ui.replySynonymResults.isEmpty {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 5) {
-                        Text("“\(ui.replySynonymWord)” →").font(.system(size: 12, weight: .semibold)).foregroundColor(pal.subtle)
+                        Text("“\(ui.replySynonymWord)” →").font(.system(size: 15, weight: .bold)).foregroundColor(pal.subtle)
                         ForEach(ui.replySynonymResults, id: \.self) { w in
                             Button { model.chooseReplySynonym(w) } label: {
                                 Text(w)
-                                    .font(.system(size: 12, weight: .semibold))
-                                    .padding(.horizontal, 9).padding(.vertical, 5)
+                                    .font(.system(size: 15, weight: .bold))
+                                    .padding(.horizontal, 11).padding(.vertical, 7)
                                     .background(Capsule().fill(pal.card))
                                     .foregroundColor(pal.text)
                             }.buttonStyle(PressScale())
@@ -463,15 +517,15 @@ struct ReplyPanel: View {
                 }
             }
             if let te = ui.replyToolError {
-                Text(te).font(.system(size: 12)).foregroundColor(.red).lineLimit(3)
+                Text(te).font(.system(size: 13, weight: .medium)).foregroundColor(.red).lineLimit(3)
             }
             replyBox
             HStack(spacing: 8) {
                 Button(action: model.insertCurrentReply) {
                     Label("Insert", systemImage: "text.insert")
-                        .font(.system(size: 13, weight: .semibold))
+                        .font(.system(size: 16, weight: .bold))
                         .frame(maxWidth: .infinity)
-                        .padding(.vertical, 9)
+                        .padding(.vertical, 11)
                         .background(Capsule().fill(ui.replyText.isEmpty ? pal.card : Brand.accent))
                         .foregroundColor(ui.replyText.isEmpty ? pal.subtle : .white)
                 }
@@ -479,9 +533,9 @@ struct ReplyPanel: View {
                 .disabled(ui.replyText.isEmpty || ui.replyBusy)
                 Button(action: model.copyCurrentReply) {
                     Label("Copy", systemImage: "doc.on.doc")
-                        .font(.system(size: 13, weight: .semibold))
+                        .font(.system(size: 16, weight: .bold))
                         .frame(maxWidth: .infinity)
-                        .padding(.vertical, 9)
+                        .padding(.vertical, 11)
                         .background(Capsule().fill(pal.card))
                         .foregroundColor(ui.replyText.isEmpty ? pal.subtle : pal.text)
                 }
@@ -490,7 +544,7 @@ struct ReplyPanel: View {
             }
             if !ui.replyEngine.isEmpty {
                 Text("\(ui.replyEngine) · \(ui.convoCount > 1 ? "remembers \(ui.convoCount) messages" : "from the \(ui.replyFrom)") · tap styles to blend into one reply")
-                    .font(.system(size: 10)).foregroundColor(pal.subtle).lineLimit(2)
+                    .font(.system(size: 12, weight: .medium)).foregroundColor(pal.subtle).lineLimit(2)
             }
         }
         .padding(8)
@@ -504,12 +558,12 @@ struct ReplyPanel: View {
             if ui.replyBusy && ui.replyText.isEmpty {
                 HStack(spacing: 8) {
                     ProgressView().scaleEffect(0.8)
-                    Text("Writing…").font(.system(size: 14)).foregroundColor(pal.subtle)
+                    Text("Writing…").font(.system(size: 16, weight: .semibold)).foregroundColor(pal.subtle)
                 }
             } else if !ui.replyText.isEmpty {
                 ScrollView(showsIndicators: false) {
                     Text(ui.replyText)
-                        .font(.system(size: 15, weight: .medium))
+                        .font(.system(size: 18, weight: .semibold))
                         .foregroundColor(pal.text)
                         .multilineTextAlignment(.leading)
                         .frame(maxWidth: .infinity, alignment: .leading)
@@ -523,13 +577,13 @@ struct ReplyPanel: View {
                 }
             } else if let e = ui.replyError {
                 Text(e)
-                    .font(.system(size: 13, weight: .medium))
+                    .font(.system(size: 16, weight: .medium))
                     .foregroundColor(pal.subtle)
                     .multilineTextAlignment(.center)
                     .padding(12)
             } else {
                 Text("Pick a style above")
-                    .font(.system(size: 15, weight: .medium))
+                    .font(.system(size: 18, weight: .semibold))
                     .foregroundColor(pal.subtle)
             }
         }
@@ -547,17 +601,17 @@ struct AIMenuPanel: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 8) {
-                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
                     .fill(Brand.accent)
-                    .frame(width: 22, height: 22)
-                    .overlay(Text("W").font(.system(size: 12, weight: .heavy, design: .rounded)).foregroundColor(.white))
-                Text("WriteWise").font(.system(size: 16, weight: .bold)).foregroundColor(pal.text)
+                    .frame(width: 36, height: 36)
+                    .overlay(Text("W").font(.system(size: 18, weight: .heavy, design: .rounded)).foregroundColor(.white))
+                Text("WriteWise").font(.system(size: 20, weight: .bold)).foregroundColor(pal.text)
                 Spacer()
                 Button(action: model.closePanel) {
-                    Image(systemName: "xmark.circle.fill").font(.system(size: 20)).foregroundColor(pal.subtle)
+                    Image(systemName: "xmark.circle.fill").font(.system(size: 24)).foregroundColor(pal.subtle)
                 }.buttonStyle(PressScale())
             }
-            .padding(.horizontal, 12).padding(.top, 8).padding(.bottom, 6)
+            .padding(.horizontal, 14).padding(.top, 10).padding(.bottom, 8)
             ScrollView(showsIndicators: false) {
                 VStack(spacing: 0) {
                     ForEach(ui.toolOrder) { t in
@@ -584,15 +638,15 @@ struct AIMenuPanel: View {
         Button(action: action) {
             HStack(spacing: 12) {
                 Image(systemName: icon)
-                    .font(.system(size: 14, weight: .semibold))
+                    .font(.system(size: 17, weight: .bold))
                     .foregroundColor(.white)
-                    .frame(width: 28, height: 28)
-                    .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(accent ? Brand.accent : Color(white: ui.isDark ? 0.38 : 0.62)))
-                Text(title).font(.system(size: 16, weight: .medium)).foregroundColor(pal.text)
+                    .frame(width: 36, height: 36)
+                    .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(accent ? Brand.accent : Color(white: ui.isDark ? 0.38 : 0.62)))
+                Text(title).font(.system(size: 18, weight: .bold)).foregroundColor(pal.text)
                 Spacer()
-                Image(systemName: "chevron.right").font(.system(size: 11, weight: .semibold)).foregroundColor(pal.subtle)
+                Image(systemName: "chevron.right").font(.system(size: 14, weight: .bold)).foregroundColor(pal.subtle)
             }
-            .padding(.horizontal, 12).padding(.vertical, 9)
+            .padding(.horizontal, 14).padding(.vertical, 13)
             .contentShape(Rectangle())
         }
         .buttonStyle(PressScale())
@@ -1322,6 +1376,24 @@ struct DictationOverlay: View {
                     .background(Capsule().fill(Brand.accent))
             }
             .padding(.horizontal, 10)
+            // In-keyboard voice is the default. Offer the app Dictate tab only when it can't start.
+            VStack(spacing: 4) {
+                Button(action: model.micHandoff) {
+                    Text("Dictate in the WriteWise app instead")
+                        .font(.system(size: 14, weight: .bold))
+                        .foregroundColor(.white)
+                        .padding(.horizontal, 14).padding(.vertical, 8)
+                        .background(Capsule().fill(Brand.accent.opacity(0.92)))
+                }.buttonStyle(PressScale())
+                Text(e.isFullAccess
+                     ? "Turn on Allow Full Access to dictate in the keyboard, or use the app and come back — the text will be inserted."
+                     : "If in-keyboard voice typing isn't available, dictate in the app and come back — the text will be inserted.")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundColor(pal.subtle)
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, 12)
+            }
+            .padding(.top, 2)
             if !e.isFullAccess {
                 Button { model.openApp("diagnostics") } label: {
                     Text("Open WriteWise > Mic diagnostics").font(.system(size: 11)).underline().foregroundColor(pal.subtle)
