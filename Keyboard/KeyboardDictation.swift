@@ -1,200 +1,394 @@
-import Foundation
+import UIKit
 import Speech
 import AVFoundation
 import QuartzCore
 
 enum DictationError: Equatable {
     case needsFullAccess
-    case micDenied
-    case speechDenied
-    case unavailable(String)
+    case micDenied(String)
+    case speechDenied(String)
+    case failed(summary: String, detail: String)
 
     var message: String {
         switch self {
         case .needsFullAccess:
             return "Voice typing needs Full Access. Go to Settings > General > Keyboard > Keyboards > WriteWise and turn on Allow Full Access."
         case .micDenied:
-            return "The microphone isn't allowed yet. Open the WriteWise app once and tap “Allow microphone & speech”."
+            return "The microphone isn't allowed for WriteWise. Open the WriteWise app > Setup > Mic diagnostics and tap “Allow microphone & speech” (or Settings > WriteWise > Microphone)."
         case .speechDenied:
-            return "Speech recognition isn't allowed yet. Open the WriteWise app once and tap “Allow microphone & speech”."
-        case .unavailable(let m):
-            return m
+            return "Speech recognition isn't allowed for WriteWise. Open the WriteWise app > Setup > Mic diagnostics and tap “Allow microphone & speech”."
+        case .failed(let summary, _):
+            return summary
         }
     }
+
+    var detail: String {
+        switch self {
+        case .needsFullAccess: return "Step: Full Access check\nhasFullAccess = false"
+        case .micDenied(let d), .speechDenied(let d): return d
+        case .failed(_, let d): return d
+        }
+    }
+
+    var isFullAccess: Bool { self == .needsFullAccess }
 }
 
-/// Voice typing inside the keyboard: AVAudioEngine + SFSpeechRecognizer (on-device when supported).
-/// The recognition task is rolled over every 50 s so long dictation keeps going.
+/// Voice typing inside the keyboard.
+///
+/// iOS doesn't let a keyboard extension record in its own process (AVAudioEngine fails with
+/// com.apple.coreaudio.avfaudio 561145187), so the audio comes from `WebAudioCapture`
+/// (getUserMedia inside a 1×1 WKWebView, recorded by WebKit's own process) as 16 kHz Int16 PCM.
+/// The PCM goes into SFSpeechAudioBufferRecognitionRequest (on-device when supported). If live
+/// recognition errors, the PCM kept in memory is transcribed from a WAV file when you tap Done.
+/// AVAudioEngine is only tried as a last resort if WebKit capture can't start.
 final class KeyboardDictation {
     var onText: ((String) -> Void)?
     var onLevel: ((CGFloat) -> Void)?
     var onError: ((DictationError) -> Void)?
     var onStarted: ((Bool) -> Void)?   // Bool = on-device
 
-    private var engine: AVAudioEngine?
+    private let capture: WebAudioCapture
+    private weak var host: UIView?
     private var recognizer: SFSpeechRecognizer?
     private var request: SFSpeechAudioBufferRecognitionRequest?
     private var task: SFSpeechRecognitionTask?
-    private let lock = NSLock()
+    private var urlTask: SFSpeechRecognitionTask?
+    private var engine: AVAudioEngine?
+    private let pcmFormat = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: WebAudioCapture.sampleRate, channels: 1, interleaved: true)!
+
     private var committed = ""
     private var current = ""
-    private var restartTimer: Timer?
+    private var samples: [Int16] = []
+    private let maxSamples = Int(WebAudioCapture.sampleRate) * 180   // keep up to 3 min for the file fallback
+    private var receivedAudio = false
+    private var usingEngine = false
+    private var speechErrors: [String] = []
+    private var speechRestarts = 0
+    private var rolloverTimer: Timer?
+    private var readyTimeout: DispatchWorkItem?
     private var stopped = false
     private var finished = false
     private var completion: ((String) -> Void)?
-    private var failures = 0
     private var lastLevel: CFTimeInterval = 0
+    private(set) var log: [String] = []
 
-    var fullText: String {
-        [committed, current].filter { !$0.isEmpty }.joined(separator: " ")
+    var fullText: String { [committed, current].filter { !$0.isEmpty }.joined(separator: " ") }
+
+    init(capture: WebAudioCapture, host: UIView) {
+        self.capture = capture
+        self.host = host
     }
 
+    static func describe(_ error: Error) -> String {
+        let ns = error as NSError
+        var s = "\(ns.domain) code \(ns.code): \(ns.localizedDescription)"
+        if let u = ns.userInfo[NSUnderlyingErrorKey] as? NSError { s += " (underlying \(u.domain) \(u.code))" }
+        return s
+    }
+
+    private func note(_ s: String) {
+        log.append(s)
+        SharedStore.shared.keyboardMicLog = log.suffix(30).joined(separator: "\n")
+    }
+
+    private var details: String {
+        var d = log
+        if !speechErrors.isEmpty { d.append("Speech errors: " + speechErrors.suffix(3).joined(separator: " | ")) }
+        return d.joined(separator: "\n")
+    }
+
+    // MARK: Start
+
     func start() {
-        switch SFSpeechRecognizer.authorizationStatus() {
+        note("WriteWise \(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "?") · iOS \(UIDevice.current.systemVersion)")
+        note("Step 1 Full Access: yes")
+        let status = SFSpeechRecognizer.authorizationStatus()
+        note("Step 2 Speech permission: \(Self.name(status))")
+        switch status {
         case .authorized:
             checkMic()
         case .notDetermined:
             SFSpeechRecognizer.requestAuthorization { s in
-                DispatchQueue.main.async { s == .authorized ? self.checkMic() : self.fail(.speechDenied) }
+                DispatchQueue.main.async {
+                    self.note("Step 2b Speech request from keyboard -> \(Self.name(s))")
+                    s == .authorized ? self.checkMic() : self.fail(.speechDenied(self.details))
+                }
             }
         default:
-            fail(.speechDenied)
+            fail(.speechDenied(details))
+        }
+    }
+
+    static func name(_ s: SFSpeechRecognizerAuthorizationStatus) -> String {
+        switch s {
+        case .authorized: return "authorized"
+        case .denied: return "denied"
+        case .restricted: return "restricted"
+        case .notDetermined: return "not determined"
+        @unknown default: return "unknown"
+        }
+    }
+
+    /// "granted" / "denied" / "undetermined"
+    static func micPermission() -> String {
+        if #available(iOS 17.0, *) {
+            switch AVAudioApplication.shared.recordPermission {
+            case .granted: return "granted"
+            case .denied: return "denied"
+            default: return "undetermined"
+            }
+        }
+        switch AVAudioSession.sharedInstance().recordPermission {
+        case .granted: return "granted"
+        case .denied: return "denied"
+        default: return "undetermined"
+        }
+    }
+
+    static func requestMic(_ done: @escaping (Bool) -> Void) {
+        if #available(iOS 17.0, *) {
+            AVAudioApplication.requestRecordPermission { ok in DispatchQueue.main.async { done(ok) } }
+        } else {
+            AVAudioSession.sharedInstance().requestRecordPermission { ok in DispatchQueue.main.async { done(ok) } }
         }
     }
 
     private func checkMic() {
-        let session = AVAudioSession.sharedInstance()
-        switch session.recordPermission {
-        case .granted:
+        let mic = Self.micPermission()
+        note("Step 3 Microphone permission: \(mic)")
+        switch mic {
+        case "granted":
             begin()
-        case .undetermined:
-            session.requestRecordPermission { ok in
-                DispatchQueue.main.async { ok ? self.begin() : self.fail(.micDenied) }
+        case "undetermined":
+            Self.requestMic { ok in
+                self.note("Step 3b Mic request from keyboard -> \(ok ? "granted" : "not granted")")
+                // Even if the keyboard can't show the prompt, try WebKit: it uses the app's grant.
+                self.begin()
             }
         default:
-            fail(.micDenied)
+            fail(.micDenied(details))
         }
     }
 
     private func begin() {
         guard !stopped else { return }
-        let rec = SFSpeechRecognizer(locale: Locale.current) ?? SFSpeechRecognizer(locale: Locale(identifier: "en-US"))
-        guard let r = rec, r.isAvailable else {
-            fail(.unavailable("Speech recognition isn't available right now. Check your connection or turn on on-device dictation in Settings > General > Keyboard."))
+        var rec = SFSpeechRecognizer(locale: Locale(identifier: "en-US"))
+        if rec == nil || rec?.isAvailable == false, let alt = SFSpeechRecognizer(locale: Locale.current), alt.isAvailable { rec = alt }
+        guard let r = rec else {
+            note("Step 4 Recognizer: none for en-US or \(Locale.current.identifier)")
+            fail(.failed(summary: "Speech recognition isn't available for English on this phone. Turn on Settings > General > Keyboard > Enable Dictation.", detail: details))
+            return
+        }
+        note("Step 4 Recognizer \(r.locale.identifier): available=\(r.isAvailable) onDevice=\(r.supportsOnDeviceRecognition)")
+        guard r.isAvailable else {
+            fail(.failed(summary: "Speech recognition is unavailable right now. Turn on Settings > General > Keyboard > Enable Dictation, or connect to the internet, then try again.", detail: details))
             return
         }
         recognizer = r
-        do {
-            let session = AVAudioSession.sharedInstance()
-            try session.setCategory(.record, mode: .measurement, options: [.duckOthers])
-            try session.setActive(true, options: .notifyOthersOnDeactivation)
-            let engine = AVAudioEngine()
-            self.engine = engine
-            let input = engine.inputNode
-            let fmt = input.outputFormat(forBus: 0)
-            guard fmt.sampleRate > 0, fmt.channelCount > 0 else {
-                fail(.micDenied)
-                return
-            }
-            input.installTap(onBus: 0, bufferSize: 1024, format: fmt) { [weak self] buffer, _ in
-                self?.handle(buffer)
-            }
-            engine.prepare()
-            try engine.start()
-            startTask()
-            restartTimer = Timer.scheduledTimer(withTimeInterval: 50, repeats: true) { [weak self] _ in self?.rollover() }
-            onStarted?(r.supportsOnDeviceRecognition)
-        } catch {
-            fail(.unavailable("Couldn't start the microphone (\(error.localizedDescription)). Make sure Allow Full Access is on."))
-        }
+        startRecognition()
+        startWebCapture()
     }
 
-    private func handle(_ buffer: AVAudioPCMBuffer) {
-        lock.lock()
-        let req = request
-        lock.unlock()
-        req?.append(buffer)
-        let now = CACurrentMediaTime()
-        guard now - lastLevel > 0.05, let ch = buffer.floatChannelData?[0] else { return }
-        lastLevel = now
-        let n = Int(buffer.frameLength)
-        guard n > 0 else { return }
-        var sum: Float = 0
-        var i = 0
-        while i < n { sum += ch[i] * ch[i]; i += 2 }
-        let rms = sqrt(sum / Float(max(1, n / 2)))
-        let level = CGFloat(min(1, rms * 14))
-        DispatchQueue.main.async { [weak self] in self?.onLevel?(level) }
-    }
-
-    private func startTask() {
+    private func startRecognition() {
         guard let rec = recognizer else { return }
         let req = SFSpeechAudioBufferRecognitionRequest()
         req.shouldReportPartialResults = true
         if rec.supportsOnDeviceRecognition { req.requiresOnDeviceRecognition = true }
         req.addsPunctuation = true
         req.taskHint = .dictation
-        lock.lock()
         request = req
-        lock.unlock()
         current = ""
         task = rec.recognitionTask(with: req) { [weak self] result, error in
             DispatchQueue.main.async { self?.handleResult(result, error, req) }
         }
     }
 
+    // MARK: WebKit capture
+
+    private func startWebCapture() {
+        guard let host = host else {
+            note("Step 5 WebKit: no host view")
+            startEngineFallback(reason: "no host view")
+            return
+        }
+        capture.onAudio = { [weak self] data, rms in self?.append(data, rms: rms) }
+        capture.onStarted = { [weak self] rate in
+            guard let self = self, !self.stopped else { return }
+            self.note("Step 6 WebKit mic started (device \(Int(rate)) Hz -> 16 kHz)")
+            self.started()
+        }
+        capture.onEnded = { [weak self] reason in self?.captureEnded(reason) }
+        capture.attach(to: host)
+        if capture.isReady {
+            note("Step 5 WebKit page ready")
+            capture.start()
+        } else {
+            note("Step 5 WebKit page loading…")
+            capture.onReady = { [weak self] in
+                guard let self = self, !self.stopped else { return }
+                self.readyTimeout?.cancel()
+                self.note("Step 5 WebKit page ready")
+                self.capture.start()
+            }
+            let w = DispatchWorkItem { [weak self] in
+                guard let self = self, !self.stopped, !self.capture.isReady else { return }
+                self.note("Step 5 WebKit page didn't load in 5 s")
+                self.startEngineFallback(reason: "WebKit page timeout")
+            }
+            readyTimeout = w
+            DispatchQueue.main.asyncAfter(deadline: .now() + 5, execute: w)
+        }
+    }
+
+    private func started() {
+        rolloverTimer?.invalidate()
+        rolloverTimer = Timer.scheduledTimer(withTimeInterval: 50, repeats: true) { [weak self] _ in self?.rollover() }
+        onStarted?(recognizer?.supportsOnDeviceRecognition ?? false)
+    }
+
+    private func captureEnded(_ reason: String) {
+        guard !finished, !usingEngine else { return }
+        if reason == "stopped" { return }
+        note("WebKit capture ended: \(reason)")
+        if stopped { return }
+        if !receivedAudio {
+            if reason.contains("NotAllowedError") {
+                // Permission problem: the engine path would fail too.
+                fail(.micDenied(details))
+            } else {
+                startEngineFallback(reason: reason)
+            }
+        } else {
+            // Mic was interrupted mid-way (call, Siri…): keep what we have.
+            stop { [weak self] t in self?.completionPassthrough(t) }
+        }
+    }
+
+    private var passthrough: ((String) -> Void)?
+    private func completionPassthrough(_ t: String) { passthrough?(t) }
+    /// Used by the model so an interrupted capture still inserts the text.
+    func onAutoFinish(_ f: @escaping (String) -> Void) { passthrough = f }
+
+    private func append(_ data: Data, rms: Float) {
+        guard !finished else { return }
+        let frames = data.count / 2
+        guard frames > 0 else { return }
+        if !receivedAudio { receivedAudio = true; note("Step 7 Audio is arriving") }
+        data.withUnsafeBytes { raw in
+            let p = raw.bindMemory(to: Int16.self)
+            if samples.count + frames <= maxSamples { samples.append(contentsOf: p) }
+            if let req = request, let buffer = AVAudioPCMBuffer(pcmFormat: pcmFormat, frameCapacity: AVAudioFrameCount(frames)),
+               let dst = buffer.int16ChannelData?[0], let src = p.baseAddress {
+                buffer.frameLength = AVAudioFrameCount(frames)
+                dst.update(from: src, count: frames)
+                req.append(buffer)
+            }
+        }
+        let now = CACurrentMediaTime()
+        if now - lastLevel > 0.05 {
+            lastLevel = now
+            onLevel?(CGFloat(min(1, rms * 12)))
+        }
+    }
+
+    // MARK: AVAudioEngine fallback (usually blocked in keyboards, kept as a last resort)
+
+    private func startEngineFallback(reason: String) {
+        guard !stopped, !finished else { return }
+        capture.stop()
+        usingEngine = true
+        note("Step 8 Fallback: AVAudioEngine (because: \(reason))")
+        do {
+            let session = AVAudioSession.sharedInstance()
+            try session.setCategory(.playAndRecord, mode: .default, options: [.mixWithOthers, .defaultToSpeaker, .allowBluetooth])
+            try session.setActive(true, options: .notifyOthersOnDeactivation)
+            let e = AVAudioEngine()
+            engine = e
+            let input = e.inputNode
+            let fmt = input.outputFormat(forBus: 0)
+            note("Step 8b Input format: \(Int(fmt.sampleRate)) Hz, \(fmt.channelCount) ch")
+            guard fmt.sampleRate > 0, fmt.channelCount > 0 else {
+                throw NSError(domain: "WriteWise.Mic", code: 1, userInfo: [NSLocalizedDescriptionKey: "Input has 0 Hz / 0 channels (iOS blocked the keyboard from recording)"])
+            }
+            // fresh request: this path sends float buffers
+            task?.cancel()
+            startRecognition()
+            input.installTap(onBus: 0, bufferSize: 1024, format: fmt) { [weak self] buffer, _ in
+                guard let self = self else { return }
+                self.request?.append(buffer)
+                guard let ch = buffer.floatChannelData?[0], buffer.frameLength > 0 else { return }
+                var sum: Float = 0
+                let n = Int(buffer.frameLength)
+                for i in stride(from: 0, to: n, by: 2) { sum += ch[i] * ch[i] }
+                let level = CGFloat(min(1, sqrt(sum / Float(max(1, n / 2))) * 14))
+                DispatchQueue.main.async { if !self.receivedAudio { self.receivedAudio = true }; self.onLevel?(level) }
+            }
+            e.prepare()
+            try e.start()
+            note("Step 8c AVAudioEngine started")
+            started()
+        } catch {
+            note("Step 8 AVAudioEngine failed: \(Self.describe(error))")
+            fail(.failed(summary: "The microphone couldn't start inside the keyboard. Open WriteWise > Setup > Mic diagnostics, run the test, and check the details below.", detail: details))
+        }
+    }
+
+    // MARK: Recognition
+
     private func handleResult(_ result: SFSpeechRecognitionResult?, _ error: Error?, _ req: SFSpeechAudioBufferRecognitionRequest) {
-        lock.lock()
-        let isCurrent = req === request
-        lock.unlock()
-        guard isCurrent, !finished else { return }
+        guard req === request, !finished else { return }
         if let r = result {
             current = r.bestTranscription.formattedString
-            failures = 0
             onText?(fullText)
             if r.isFinal {
                 if stopped { complete(); return }
                 committed = fullText
                 current = ""
-                startTask()
+                startRecognition()
                 return
             }
         }
-        if error != nil {
+        if let error = error {
+            let ns = error as NSError
+            let silent = ns.domain == "kAFAssistantErrorDomain" && (ns.code == 1110 || ns.code == 216 || ns.code == 203)
+            if !silent { speechErrors.append(Self.describe(error)) }
             if stopped { complete(); return }
-            // Silence timeouts and hiccups: keep listening with a fresh task.
-            failures += 1
-            if failures > 4 && fullText.isEmpty {
-                fail(.unavailable("Couldn't hear anything. Check that the microphone works and try again."))
-                return
-            }
             committed = fullText
             current = ""
-            startTask()
+            speechRestarts += 1
+            if speechRestarts <= 6 {
+                startRecognition()          // keep listening; PCM is still buffered for the file fallback
+            } else {
+                request = nil
+                task = nil
+            }
         }
     }
 
     private func rollover() {
-        guard !stopped, !finished else { return }
-        let oldTask = task
-        let oldReq = request
+        guard !stopped, !finished, !usingEngine else { return }
+        let oldTask = task, oldReq = request
         committed = fullText
         current = ""
-        startTask()
+        startRecognition()
         oldReq?.endAudio()
-        oldTask?.cancel()
+        oldTask?.finish()
     }
+
+    // MARK: Stop
 
     /// Stop listening and return the final text (waits briefly for the last words).
     func stop(_ done: @escaping (String) -> Void) {
-        guard !finished else { return }
+        guard !finished, completion == nil else { return }
         stopped = true
         completion = done
-        restartTimer?.invalidate()
-        restartTimer = nil
+        rolloverTimer?.invalidate()
+        rolloverTimer = nil
+        readyTimeout?.cancel()
+        capture.stop()
         stopEngine()
         request?.endAudio()
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [weak self] in self?.complete() }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in self?.complete() }
     }
 
     func cancel() {
@@ -205,12 +399,89 @@ final class KeyboardDictation {
     }
 
     private func complete() {
-        guard !finished else { return }
+        guard !finished, urlTask == nil else { return }
+        let text = fullText.trimmingCharacters(in: .whitespacesAndNewlines)
+        if text.isEmpty {
+            if samples.count > Int(WebAudioCapture.sampleRate / 2) {
+                transcribeFile()
+                return
+            }
+            if !receivedAudio {
+                note("No audio reached the keyboard")
+                fail(.failed(summary: "No sound reached the keyboard. Check the details below, then open WriteWise > Setup > Mic diagnostics.", detail: details))
+                return
+            }
+            if !speechErrors.isEmpty {
+                fail(.failed(summary: "The microphone worked, but speech recognition failed.", detail: details))
+                return
+            }
+        }
         finished = true
-        let text = fullText
         cleanup()
         completion?(text)
         completion = nil
+    }
+
+    /// Fallback: write the captured PCM to a WAV file and run SFSpeechURLRecognitionRequest.
+    private func transcribeFile() {
+        guard let rec = recognizer ?? SFSpeechRecognizer(locale: Locale(identifier: "en-US")) else {
+            fail(.failed(summary: "Speech recognition isn't available.", detail: details)); return
+        }
+        let seconds = Double(samples.count) / WebAudioCapture.sampleRate
+        note(String(format: "Step 9 File fallback: %.1f s of audio", seconds))
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("writewise-dictation.wav")
+        do {
+            try Self.wav(samples, rate: Int(WebAudioCapture.sampleRate)).write(to: url, options: .atomic)
+        } catch {
+            note("Step 9 WAV write failed: \(Self.describe(error))")
+            fail(.failed(summary: "Couldn't save the recording for transcription.", detail: details)); return
+        }
+        let req = SFSpeechURLRecognitionRequest(url: url)
+        req.shouldReportPartialResults = false
+        req.addsPunctuation = true
+        if rec.supportsOnDeviceRecognition { req.requiresOnDeviceRecognition = true }
+        let timeout = DispatchWorkItem { [weak self] in
+            guard let self = self, !self.finished else { return }
+            self.note("Step 9 File recognition timed out")
+            self.fail(.failed(summary: "Speech recognition took too long.", detail: self.details))
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 20, execute: timeout)
+        urlTask = rec.recognitionTask(with: req) { [weak self] result, error in
+            DispatchQueue.main.async {
+                guard let self = self, !self.finished else { return }
+                if let r = result, r.isFinal {
+                    timeout.cancel()
+                    try? FileManager.default.removeItem(at: url)
+                    let t = r.bestTranscription.formattedString
+                    self.finished = true
+                    self.cleanup()
+                    self.completion?(t)
+                    self.completion = nil
+                } else if let error = error {
+                    timeout.cancel()
+                    try? FileManager.default.removeItem(at: url)
+                    self.note("Step 9 File recognition error: \(Self.describe(error))")
+                    let ns = error as NSError
+                    if ns.code == 1110 {
+                        self.fail(.failed(summary: "No speech was detected. Speak a little louder and try again.", detail: self.details))
+                    } else {
+                        self.fail(.failed(summary: "The microphone worked, but speech recognition failed.", detail: self.details))
+                    }
+                }
+            }
+        }
+    }
+
+    static func wav(_ samples: [Int16], rate: Int) -> Data {
+        var d = Data()
+        func u32(_ v: UInt32) { var x = v.littleEndian; withUnsafeBytes(of: &x) { d.append(contentsOf: $0) } }
+        func u16(_ v: UInt16) { var x = v.littleEndian; withUnsafeBytes(of: &x) { d.append(contentsOf: $0) } }
+        let bytes = UInt32(samples.count * 2)
+        d.append(contentsOf: Array("RIFF".utf8)); u32(36 + bytes); d.append(contentsOf: Array("WAVE".utf8))
+        d.append(contentsOf: Array("fmt ".utf8)); u32(16); u16(1); u16(1); u32(UInt32(rate)); u32(UInt32(rate * 2)); u16(2); u16(16)
+        d.append(contentsOf: Array("data".utf8)); u32(bytes)
+        samples.withUnsafeBytes { d.append(contentsOf: $0) }
+        return d
     }
 
     private func fail(_ e: DictationError) {
@@ -230,16 +501,24 @@ final class KeyboardDictation {
 
     /// Release everything so the keyboard's memory stays low.
     private func cleanup() {
-        restartTimer?.invalidate()
-        restartTimer = nil
+        rolloverTimer?.invalidate()
+        rolloverTimer = nil
+        readyTimeout?.cancel()
+        capture.onAudio = nil
+        capture.onStarted = nil
+        capture.onEnded = nil
+        capture.onReady = nil
+        capture.stop()
         stopEngine()
-        engine = nil
+        if engine != nil {
+            engine = nil
+            try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        }
         task?.cancel()
         task = nil
-        lock.lock()
+        urlTask = nil
         request = nil
-        lock.unlock()
         recognizer = nil
-        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        samples = []
     }
 }

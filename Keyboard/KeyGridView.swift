@@ -25,12 +25,13 @@ protocol KeyGridDelegate: AnyObject {
 
 struct KeyTheme {
     let dark: Bool
-    var background: UIColor { dark ? UIColor(white: 0.10, alpha: 1) : UIColor(red: 0.82, green: 0.84, blue: 0.87, alpha: 1) }
-    var key: UIColor { dark ? UIColor(white: 0.40, alpha: 1) : .white }
-    var special: UIColor { dark ? UIColor(white: 0.25, alpha: 1) : UIColor(red: 0.67, green: 0.70, blue: 0.75, alpha: 1) }
-    var pressed: UIColor { dark ? UIColor(white: 0.55, alpha: 1) : UIColor(red: 0.67, green: 0.70, blue: 0.75, alpha: 1) }
-    var specialPressed: UIColor { dark ? UIColor(white: 0.40, alpha: 1) : .white }
-    var text: UIColor { dark ? .white : .black }
+    // light-first: #D1D3D9 tray, white keys, #ABB0BA function keys (like the iOS keyboard)
+    var background: UIColor { dark ? UIColor(red: 0.13, green: 0.13, blue: 0.14, alpha: 1) : UIColor(red: 0.820, green: 0.827, blue: 0.851, alpha: 1) }
+    var key: UIColor { dark ? UIColor(white: 0.42, alpha: 1) : .white }
+    var special: UIColor { dark ? UIColor(white: 0.27, alpha: 1) : UIColor(red: 0.671, green: 0.690, blue: 0.729, alpha: 1) }
+    var pressed: UIColor { dark ? UIColor(white: 0.56, alpha: 1) : UIColor(red: 0.671, green: 0.690, blue: 0.729, alpha: 1) }
+    var specialPressed: UIColor { dark ? UIColor(white: 0.42, alpha: 1) : .white }
+    var text: UIColor { dark ? .white : UIColor(white: 0.05, alpha: 1) }
     var accent: UIColor { UIColor(red: 0.42, green: 0.36, blue: 0.91, alpha: 1) }
 }
 
@@ -51,7 +52,7 @@ final class KeyCapView: UIView {
         layer.cornerRadius = 6
         layer.cornerCurve = .continuous
         layer.shadowColor = UIColor.black.cgColor
-        layer.shadowOpacity = 0.30
+        layer.shadowOpacity = 0.20
         layer.shadowOffset = CGSize(width: 0, height: 1)
         layer.shadowRadius = 0
         label.textAlignment = .center
@@ -127,7 +128,7 @@ final class KeyGridView: UIView, UIInputViewAudioFeedback {
         bubble.layer.cornerRadius = 9
         bubble.layer.cornerCurve = .continuous
         bubble.layer.shadowColor = UIColor.black.cgColor
-        bubble.layer.shadowOpacity = 0.35
+        bubble.layer.shadowOpacity = 0.22
         bubble.layer.shadowRadius = 3
         bubble.layer.shadowOffset = CGSize(width: 0, height: 1)
         bubble.isHidden = true
@@ -137,7 +138,7 @@ final class KeyGridView: UIView, UIInputViewAudioFeedback {
         accentStrip.isUserInteractionEnabled = false
         accentStrip.layer.cornerRadius = 9
         accentStrip.layer.shadowColor = UIColor.black.cgColor
-        accentStrip.layer.shadowOpacity = 0.35
+        accentStrip.layer.shadowOpacity = 0.22
         accentStrip.layer.shadowRadius = 4
         accentStrip.isHidden = true
     }

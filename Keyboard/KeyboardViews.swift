@@ -2,11 +2,13 @@ import SwiftUI
 
 struct Palette {
     let dark: Bool
-    var background: Color { dark ? Color(white: 0.10) : Color(red: 0.82, green: 0.84, blue: 0.87) }
-    var text: Color { dark ? .white : .black }
-    var subtle: Color { dark ? Color(white: 0.65) : Color(white: 0.36) }
-    var card: Color { dark ? Color(white: 0.22) : Color.white }
-    var cardShadow: Color { .black.opacity(dark ? 0.4 : 0.12) }
+    // light-first: iOS-style #D1D3D9 tray, white cards, very soft shadows
+    var background: Color { dark ? Color(red: 0.13, green: 0.13, blue: 0.14) : Color(red: 0.820, green: 0.827, blue: 0.851) }
+    var text: Color { dark ? .white : Color(white: 0.08) }
+    var subtle: Color { dark ? Color(white: 0.62) : Color(white: 0.42) }
+    var card: Color { dark ? Color(white: 0.27) : Color.white }
+    var cardShadow: Color { .black.opacity(dark ? 0.35 : 0.08) }
+    var highlight: Color { dark ? Color(white: 0.34) : Color.white }
 }
 
 // MARK: Top bar (toolbar + optional AI prompt bar)
@@ -66,9 +68,9 @@ struct ToolbarView: View {
 
     var badge: some View {
         ZStack(alignment: .topTrailing) {
-            Circle().fill(LinearGradient(colors: [Brand.accent, Color(red: 0.30, green: 0.24, blue: 0.80)], startPoint: .top, endPoint: .bottom))
-                .frame(width: 34, height: 34)
-                .overlay(Text("W").font(.system(size: 17, weight: .heavy, design: .rounded)).foregroundColor(.white))
+            Circle().fill(Brand.accent)
+                .frame(width: 30, height: 30)
+                .overlay(Text("W").font(.system(size: 15, weight: .heavy, design: .rounded)).foregroundColor(.white))
             if ui.issues.isEmpty {
                 Group {
                     if let t = ui.tone {
@@ -116,10 +118,19 @@ struct ToolbarView: View {
         } else {
             HStack(spacing: 0) {
                 ForEach(Array(ui.predictions.enumerated()), id: \.offset) { idx, w in
-                    if idx > 0 { Rectangle().fill(pal.subtle.opacity(0.3)).frame(width: 1, height: 22) }
+                    let isFix = ui.correctionIndex == idx
+                    if idx > 0 { Rectangle().fill(pal.subtle.opacity(0.25)).frame(width: 0.5, height: 20) }
                     Button { model.choosePrediction(w) } label: {
-                        Text(w).font(.system(size: 16, weight: idx == 1 ? .medium : .regular)).foregroundColor(pal.text).lineLimit(1)
-                            .frame(maxWidth: .infinity, minHeight: 38)
+                        Text(w).font(.system(size: 16, weight: isFix ? .semibold : (idx == 1 ? .medium : .regular)))
+                            .foregroundColor(isFix ? Brand.accent : pal.text).lineLimit(1)
+                            .padding(.horizontal, 8)
+                            .frame(maxWidth: .infinity, minHeight: 32)
+                            .background(
+                                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                    .fill(isFix ? pal.highlight : Color.clear)
+                                    .shadow(color: isFix ? pal.cardShadow : .clear, radius: 1, y: 0.5)
+                                    .padding(.horizontal, 3)
+                            )
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(PressScale())
@@ -147,10 +158,12 @@ struct ToolIcon: View {
     var body: some View {
         Button(action: action) {
             Image(systemName: system)
-                .font(.system(size: 16, weight: .semibold))
+                .font(.system(size: 15, weight: .semibold))
                 .foregroundColor(active ? .white : Brand.accent)
+                .frame(width: 30, height: 30)
+                .background(Circle().fill(active ? Brand.accent : Color.clear))
                 .frame(width: 34, height: 34)
-                .background(Circle().fill(active ? Brand.accent : pal.card).shadow(color: pal.cardShadow, radius: 1, y: 1))
+                .contentShape(Rectangle())
         }
         .buttonStyle(PressScale())
     }
@@ -176,8 +189,8 @@ struct IssueCard: View {
                 .font(.system(size: 14))
                 Capsule().fill(issue.kind.color).frame(height: 3)
             }
-            .padding(.horizontal, 9).padding(.top, 6).padding(.bottom, 3)
-            .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(pal.card).shadow(color: pal.cardShadow, radius: 1, y: 1))
+            .padding(.horizontal, 9).padding(.top, 4).padding(.bottom, 2)
+            .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(pal.card).shadow(color: pal.cardShadow, radius: 0.5, y: 0.5))
         }
         .buttonStyle(PressScale())
     }
@@ -532,25 +545,47 @@ struct DictationOverlay: View {
     }
 
     func errorView(_ e: DictationError) -> some View {
-        VStack(spacing: 10) {
-            Image(systemName: e == .needsFullAccess ? "lock.shield" : "mic.slash.fill")
-                .font(.system(size: 30)).foregroundColor(Brand.accent)
-            Text(e.message).font(.system(size: 14)).foregroundColor(pal.text)
-                .multilineTextAlignment(.center).padding(.horizontal, 16)
-            HStack(spacing: 10) {
+        VStack(spacing: 8) {
+            HStack(alignment: .top, spacing: 10) {
+                Image(systemName: e.isFullAccess ? "lock.shield" : "mic.slash.fill")
+                    .font(.system(size: 22)).foregroundColor(Brand.accent)
+                Text(e.message).font(.system(size: 13, weight: .medium)).foregroundColor(pal.text)
+                    .fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 12).padding(.top, 8)
+            ScrollView {
+                Text(e.detail)
+                    .font(.system(size: 10.5, design: .monospaced))
+                    .foregroundColor(pal.subtle)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(8)
+            }
+            .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(pal.card))
+            .padding(.horizontal, 10)
+            HStack(spacing: 8) {
                 Button("Close", action: model.cancelDictation)
-                    .font(.system(size: 14, weight: .semibold))
-                    .padding(.horizontal, 14).padding(.vertical, 8)
+                    .font(.system(size: 14, weight: .semibold)).foregroundColor(pal.text)
+                    .padding(.horizontal, 14).padding(.vertical, 7)
                     .background(Capsule().fill(pal.card))
+                if !e.isFullAccess {
+                    Button("Copy details") { model.copyDictationDetails(e) }
+                        .font(.system(size: 14, weight: .semibold)).foregroundColor(pal.text)
+                        .padding(.horizontal, 14).padding(.vertical, 7)
+                        .background(Capsule().fill(pal.card))
+                }
+                Spacer()
                 Button("Try again", action: model.startDictation)
                     .font(.system(size: 14, weight: .semibold)).foregroundColor(.white)
-                    .padding(.horizontal, 14).padding(.vertical, 8)
+                    .padding(.horizontal, 14).padding(.vertical, 7)
                     .background(Capsule().fill(Brand.accent))
             }
-            if e != .needsFullAccess {
-                Button { model.openApp("permissions") } label: {
-                    Text("Open WriteWise to allow access").font(.system(size: 12)).underline().foregroundColor(pal.subtle)
+            .padding(.horizontal, 10)
+            if !e.isFullAccess {
+                Button { model.openApp("diagnostics") } label: {
+                    Text("Open WriteWise > Mic diagnostics").font(.system(size: 11)).underline().foregroundColor(pal.subtle)
                 }
+                .padding(.bottom, 4)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)

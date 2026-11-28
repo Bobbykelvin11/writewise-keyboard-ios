@@ -9,6 +9,8 @@ enum AssistantTab: Hashable { case rewrite, ai }
 final class UIState: ObservableObject {
     @Published var issues: [WritingIssue] = []
     @Published var predictions: [String] = ["I", "The", "Thanks"]
+    /// Index in `predictions` holding the correction that will be applied on space.
+    @Published var correctionIndex: Int?
     @Published var tone: ToneResult?
     @Published var panel: KBPanel = .none
     @Published var tab: AssistantTab = .rewrite
@@ -75,11 +77,14 @@ final class KeyboardModel: KeyGridDelegate {
     private var lastShiftTap: CFTimeInterval = 0
     private var lastSpaceTap: CFTimeInterval = 0
     private var lastAutocorrect: (original: String, corrected: String)?
+    private var rejectedCorrections = Set<String>()   // words the user reverted this session
     private var contextSnapshot = ""
     private var dictation: KeyboardDictation?
+    private var webCapture: WebAudioCapture?
     private var toastWork: DispatchWorkItem?
     // cached settings (read once per appearance, not per keystroke)
     private var sHaptics = true, sSound = false, sAutocorrect = true, sAutoCap = true, sDoubleSpace = true, sLive = true, sTone = true
+    private var sTheme: AppTheme = .light
 
     private var proxy: UITextDocumentProxy? { controller?.textDocumentProxy }
 
@@ -93,14 +98,22 @@ final class KeyboardModel: KeyGridDelegate {
         sDoubleSpace = store.doubleSpacePeriod
         sLive = store.liveChecks
         sTone = store.showTone
+        sTheme = store.theme
         haptic.prepare()
+        bgQueue.async { Lexicon.shared.ensureLoaded() }
+        if let c = controller { store.recordKeyboardStatus(fullAccess: c.hasFullAccess) }
         refreshEnvironment()
         scheduleCheck(delay: 0.05)
     }
 
     func refreshEnvironment() {
         guard let c = controller else { return }
-        let dark = c.textDocumentProxy.keyboardAppearance == .dark || c.traitCollection.userInterfaceStyle == .dark
+        let dark: Bool
+        switch sTheme {
+        case .light: dark = false
+        case .dark: dark = true
+        case .system: dark = c.textDocumentProxy.keyboardAppearance == .dark || c.traitCollection.userInterfaceStyle == .dark
+        }
         if ui.isDark != dark { ui.isDark = dark }
         if ui.fullAccess != c.hasFullAccess { ui.fullAccess = c.hasFullAccess }
         grid?.apply(theme: KeyTheme(dark: dark))
@@ -189,17 +202,42 @@ final class KeyboardModel: KeyGridDelegate {
         gridInsert(" ")
     }
 
-    private func applyAutocorrectBeforeBoundary(_ p: UITextDocumentProxy) {
-        guard let before = p.documentContextBeforeInput else { return }
-        let word = GrammarEngine.trailingWord(before)
-        guard !word.isEmpty else { return }
-        if let fix = mainEngine.autocorrection(for: word), fix != word {
-            for _ in 0..<word.count { p.deleteBackward() }
-            p.insertText(fix)
-            lastAutocorrect = (word, fix)
-        } else {
-            lastAutocorrect = nil
+    /// Fields where correcting would be harmful (URLs, emails, passwords, code fields).
+    private func autocorrectAllowed(_ p: UITextDocumentProxy) -> Bool {
+        if let t = p.autocorrectionType, t == .no { return false }
+        if p.isSecureTextEntry == true { return false }
+        switch p.keyboardType ?? .default {
+        case .URL, .emailAddress, .webSearch, .twitter, .numberPad, .phonePad, .decimalPad, .asciiCapableNumberPad, .namePhonePad: return false
+        default: break
         }
+        if let ct: UITextContentType = (p.textContentType ?? nil), [UITextContentType.URL, .emailAddress, .username, .password, .oneTimeCode].contains(ct) { return false }
+        return true
+    }
+
+    /// Correction for the word right before the cursor, applying all the "never touch" rules.
+    static func pendingCorrection(engine: GrammarEngine, before: String, rejected: Set<String>) -> (word: String, fix: String)? {
+        let word = GrammarEngine.trailingWord(before)
+        guard !word.isEmpty, !rejected.contains(word.lowercased()) else { return nil }
+        let token = GrammarEngine.trailingToken(before)
+        if token != word {
+            // "www.site.co", "me@mail", "#tag", "@name", "3pm" -> leave alone
+            if token.contains(where: { "@/#.:_\\".contains($0) || $0.isNumber }) { return nil }
+        }
+        let start = GrammarEngine.isSentenceStart(String(before.dropLast(word.count)))
+        guard let fix = engine.autocorrection(for: word, sentenceStart: start), fix != word else { return nil }
+        return (word, fix)
+    }
+
+    private func applyAutocorrectBeforeBoundary(_ p: UITextDocumentProxy) {
+        guard autocorrectAllowed(p), let before = p.documentContextBeforeInput,
+              let c = KeyboardModel.pendingCorrection(engine: mainEngine, before: before, rejected: rejectedCorrections) else {
+            lastAutocorrect = nil
+            return
+        }
+        for _ in 0..<c.word.count { p.deleteBackward() }
+        p.insertText(c.fix)
+        lastAutocorrect = (c.word, c.fix)
+        if ui.correctionIndex != nil { ui.correctionIndex = nil }
     }
 
     func gridDelete() {
@@ -212,6 +250,7 @@ final class KeyboardModel: KeyGridDelegate {
            last == " " || last == "\n" || ".,!?;:".contains(last), before.dropLast().hasSuffix(ac.corrected) {
             for _ in 0..<(ac.corrected.count + 1) { p.deleteBackward() }
             p.insertText(ac.original)
+            rejectedCorrections.insert(ac.original.lowercased())
             lastAutocorrect = nil
             scheduleCheck()
             return
@@ -320,13 +359,24 @@ final class KeyboardModel: KeyGridDelegate {
         guard gen.isCurrent(token), let p = proxy else { return }
         let before = String((p.documentContextBeforeInput ?? "").suffix(800))
         let live = sLive, toneOn = sTone
+        let correct = sAutocorrect && autocorrectAllowed(p)
+        let rejected = rejectedCorrections
         let engine = bgEngine
         let g = gen
         bgQueue.async { [weak self] in
             guard g.isCurrent(token) else { return }
             let issues = live ? engine.check(before, ignoreTrailingWord: true, endPunctuation: before.hasSuffix("\n")) : []
             guard g.isCurrent(token) else { return }
-            let preds = engine.predictions(context: before)
+            var preds = engine.predictions(context: before)
+            var corrIndex: Int?
+            if correct, let c = KeyboardModel.pendingCorrection(engine: engine, before: before, rejected: rejected) {
+                let others = preds.filter { $0 != c.fix && !$0.hasPrefix("“") }
+                preds = ["“\(c.word)”", c.fix] + Array(others.prefix(1))
+                corrIndex = 1
+            } else {
+                // without a correction, don't offer one in the bar either
+                preds = preds.filter { !$0.isEmpty }
+            }
             let tone = toneOn ? ToneDetector.detect(before) : nil
             DispatchQueue.main.async {
                 guard let self = self, g.isCurrent(token) else { return }
@@ -335,6 +385,7 @@ final class KeyboardModel: KeyGridDelegate {
                     withAnimation(.spring(response: 0.32, dampingFraction: 0.82)) { self.ui.issues = issues }
                 }
                 if self.ui.predictions != preds { self.ui.predictions = preds }
+                if self.ui.correctionIndex != corrIndex { self.ui.correctionIndex = corrIndex }
                 if self.ui.tone != tone { self.ui.tone = tone }
             }
         }
@@ -403,7 +454,7 @@ final class KeyboardModel: KeyGridDelegate {
         let isPunct = w.count == 1 && (w.first?.isPunctuation ?? false)
         if isPunct, (p.documentContextBeforeInput ?? "").hasSuffix(" ") { p.deleteBackward() }
         p.insertText(w + " ")
-        if literal { store.addWord(w) }
+        if literal { store.addWord(w); rejectedCorrections.insert(w.lowercased()) }
         lastAutocorrect = nil
         updateAutoShift()
         scheduleCheck()
@@ -553,11 +604,16 @@ final class KeyboardModel: KeyGridDelegate {
         dictation?.cancel()
         dict.reset()
         setPanel(.dictation)
-        guard controller?.hasFullAccess == true else {
+        guard let c = controller else { return }
+        store.recordKeyboardStatus(fullAccess: c.hasFullAccess)
+        guard c.hasFullAccess else {
+            store.keyboardMicLog = "Step 1 Full Access: NO (hasFullAccess = false)"
             dict.phase = .error(.needsFullAccess)
             return
         }
-        let d = KeyboardDictation()
+        let cap: WebAudioCapture
+        if let existing = webCapture { cap = existing } else { cap = WebAudioCapture(); webCapture = cap }
+        let d = KeyboardDictation(capture: cap, host: c.view)
         dictation = d
         let state = dict
         d.onStarted = { onDevice in
@@ -570,22 +626,34 @@ final class KeyboardModel: KeyGridDelegate {
             state.phase = .error(e)
             self?.dictation = nil
         }
+        d.onAutoFinish { [weak self] text in self?.dictationFinished(text) }
         d.start()
     }
 
     func finishDictation() {
         guard let d = dictation else { closePanel(); return }
         dict.phase = .finishing
-        let polish = dict.polish
-        d.stop { [weak self] text in
-            guard let self = self else { return }
-            self.dictation = nil
-            let clean = text.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !clean.isEmpty {
-                self.insertSmart(polish ? RewriteEngine.polishDictation(clean) : clean)
-            }
-            self.setPanel(.none)
+        d.stop { [weak self] text in self?.dictationFinished(text) }
+    }
+
+    private func dictationFinished(_ text: String) {
+        dictation = nil
+        let clean = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !clean.isEmpty {
+            insertSmart(dict.polish ? RewriteEngine.polishDictation(clean) : clean)
         }
+        setPanel(.none)
+    }
+
+    /// Frees the hidden web view (and its memory) when the keyboard goes away.
+    func releaseAudio() {
+        webCapture?.tearDown()
+        webCapture = nil
+    }
+
+    func copyDictationDetails(_ e: DictationError) {
+        UIPasteboard.general.string = e.message + "\n\n" + e.detail
+        showToast("Mic details copied")
     }
 
     func cancelDictation() {
