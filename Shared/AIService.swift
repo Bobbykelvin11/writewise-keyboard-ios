@@ -137,8 +137,19 @@ enum AIService {
         }
     }
 
+    /// Extra system text so models handle Nigerian English / Pidgin and can copy the user's voice.
+    static func nigerianStyleHint(for text: String) -> String {
+        let s = SharedStore.shared
+        var out = " Understand Nigerian English and Nigerian Pidgin when they appear; keep names and meaning."
+        let ex = s.voiceMemory.styleExamples()
+        if !ex.isEmpty { out += " Examples of how this person speaks: " + ex.prefix(6).joined(separator: " | ") + "." }
+        else if PidginEnglish.looksLikePidgin(text) { out += " The text may include Pidgin words such as dey, wetin, abeg, wahala or sabi." }
+        return out
+    }
+
     static func buildPrompt(_ action: WriteAction, text: String, prompt: String, language: String, long: Bool) -> (String, String) {
         var system = "You are WriteWise, a writing assistant built into a phone keyboard. Follow the task exactly. Output only the final text: no quotes, no explanations, no preamble, no markdown. Keep the user's meaning, names and facts. Answer in the same language as the input unless asked to translate."
+        system += nigerianStyleHint(for: text)
         if long { system += " Longer, detailed output is fine when it helps." }
         var user = action.instruction(language: language)
         let p = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -197,6 +208,60 @@ enum AIService {
         }
         if let e = lastError { throw e }
         throw AIError.needsAI("“\(action.title)” needs Apple Intelligence (iOS 26) or an AI key. Add a free key in the WriteWise app > Settings > AI.")
+    }
+
+
+    /// Same engines as `run`, but streams the growing text to `update` on the main queue when the on-device model can stream.
+    static func runStreaming(_ action: WriteAction, text: String, prompt: String = "", allowNetwork: Bool,
+                             update: @escaping (String, String) -> Void) async throws -> AIOutput {
+        let s = SharedStore.shared
+        let (system, user) = buildPrompt(action, text: text, prompt: prompt, language: s.translateLanguage, long: false)
+        if (s.provider == .auto || s.provider == .onDevice) && onDeviceAvailable {
+            #if canImport(FoundationModels)
+            if #available(iOS 26.0, *) {
+                do {
+                    let session = LanguageModelSession(instructions: system)
+                    var last = ""
+                    var shown = 0
+                    for try await snapshot in session.streamResponse(to: user) {
+                        last = snapshot.content
+                        if last.count - shown < 8 { continue }
+                        shown = last.count
+                        let text = clean(last)
+                        if !text.isEmpty { DispatchQueue.main.async { update(text, "Apple on-device AI") } }
+                    }
+                    let final = clean(last)
+                    if !final.isEmpty {
+                        DispatchQueue.main.async { update(final, "Apple on-device AI") }
+                        return AIOutput(text: final, engine: "Apple on-device AI")
+                    }
+                } catch {}
+            }
+            #endif
+        }
+        let out = try await run(action, text: text, prompt: prompt, allowNetwork: allowNetwork)
+        DispatchQueue.main.async { update(out.text, out.engine) }
+        return out
+    }
+
+    /// Clean English from a Nigerian English / Pidgin transcript: offline map first, then the AI engines.
+    static func cleanSpoken(_ raw: String, allowNetwork: Bool) async -> String {
+        let s = SharedStore.shared
+        let custom = s.voiceCorrections + s.voiceMemory.corrections
+        let mapped = PidginEnglish.toStandardEnglish(raw, custom: custom)
+        var system = "You are WriteWise. " + PidginEnglish.cleanPrompt
+        let examples = s.voiceMemory.styleExamples()
+        if !examples.isEmpty { system += " The speaker often says things like: " + examples.joined(separator: " | ") + "." }
+        let user = "Speech:\n\"\"\"\n\(mapped)\n\"\"\""
+        var candidate: String?
+        if (s.provider == .auto || s.provider == .onDevice) && onDeviceAvailable {
+            candidate = try? await runOnDevice(system: system, user: user)
+        }
+        if candidate == nil, allowNetwork, s.hasCustomEndpoint, s.provider != .offline {
+            candidate = try? await runCustom(system: system, user: user, temperature: 0.3)
+        }
+        if let c = candidate.map(clean), !c.isEmpty { return c }
+        return mapped
     }
 
     // MARK: AI tools (Feature Order) and Write | Reply with Text Preferences

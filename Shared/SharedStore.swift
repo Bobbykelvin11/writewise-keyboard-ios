@@ -115,6 +115,44 @@ final class SharedStore {
     var liveChecks: Bool { get { bool("liveChecks", true) } set { defaults.set(newValue, forKey: "liveChecks") } }
     var toneSuggestions: Bool { get { bool("toneSuggestions", true) } set { defaults.set(newValue, forKey: "toneSuggestions") } }
     var polishDictation: Bool { get { bool("polishDictation", true) } set { defaults.set(newValue, forKey: "polishDictation") } }
+    /// Auto-fix completed sentences while typing. On by default.
+    var autoGrammar: Bool { get { bool("autoGrammar", true) } set { defaults.set(newValue, forKey: "autoGrammar") } }
+    /// Clean English is the default output; recognition still prefers a Nigerian English locale.
+    var voiceMode: VoiceMode {
+        get { VoiceMode(rawValue: string("voiceMode", VoiceMode.defaultMode.rawValue)) ?? .cleanEnglish }
+        set { defaults.set(newValue.rawValue, forKey: "voiceMode") }
+    }
+    /// User-edited "heard → meant" list (Settings > My words).
+    var voiceCorrections: [VoiceCorrection] {
+        get {
+            guard let d = defaults.data(forKey: "voiceCorrections"),
+                  let a = try? JSONDecoder().decode([VoiceCorrection].self, from: d) else { return [] }
+            return a
+        }
+        set { defaults.set(try? JSONEncoder().encode(newValue), forKey: "voiceCorrections") }
+    }
+    func addVoiceCorrection(_ c: VoiceCorrection) {
+        let from = c.from.trimmingCharacters(in: .whitespacesAndNewlines)
+        let to = c.to.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !from.isEmpty, !to.isEmpty else { return }
+        var a = voiceCorrections
+        a.removeAll { $0.from.compare(from, options: [.caseInsensitive]) == .orderedSame }
+        a.insert(VoiceCorrection(from: from, to: to), at: 0)
+        voiceCorrections = a
+    }
+    func removeVoiceCorrection(_ c: VoiceCorrection) {
+        voiceCorrections = voiceCorrections.filter { $0.id != c.id }
+    }
+    var voiceMemory: VoiceMemory {
+        get { VoiceMemoryStore.load(groupID: groupID, defaults: defaults) }
+        set { VoiceMemoryStore.save(newValue, groupID: groupID, defaults: defaults) }
+    }
+    func updateVoiceMemory(_ edit: (inout VoiceMemory) -> Void) {
+        var m = voiceMemory
+        edit(&m)
+        voiceMemory = m
+    }
+    func clearVoiceMemory() { voiceMemory = VoiceMemory() }
     var boldKeys: Bool { get { bool("boldKeys", true) } set { defaults.set(newValue, forKey: "boldKeys") } }
     var showTone: Bool { get { bool("showTone", true) } set { defaults.set(newValue, forKey: "showTone") } }
     var uppercaseLabels: Bool { get { bool("uppercaseLabels", true) } set { defaults.set(newValue, forKey: "uppercaseLabels") } }
