@@ -192,7 +192,14 @@ final class SharedStore {
     // MARK: Personal dictionary
     var personalWords: [String] {
         get { defaults.stringArray(forKey: "personalWords") ?? [] }
-        set { defaults.set(newValue, forKey: "personalWords") }
+        set { defaults.set(newValue, forKey: "personalWords"); reloadPersonalWords() }
+    }
+    /// Lowercased personal words, cached (the spell checks ask on every word, from background queues).
+    private let personalLock = NSLock()
+    private var personalCache: Set<String>?
+    /// Drops the cache (the app may have edited the list; the keyboard calls this when it appears).
+    func reloadPersonalWords() {
+        personalLock.lock(); personalCache = nil; personalLock.unlock()
     }
     func addWord(_ w: String) {
         let t = w.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -208,7 +215,10 @@ final class SharedStore {
     }
     func isPersonal(_ w: String) -> Bool {
         let l = w.lowercased()
-        return personalWords.contains { $0.lowercased() == l }
+        personalLock.lock()
+        defer { personalLock.unlock() }
+        if personalCache == nil { personalCache = Set(personalWords.map { $0.lowercased() }) }
+        return personalCache?.contains(l) ?? false
     }
 
     // MARK: Dictation hand-off (app -> keyboard)
