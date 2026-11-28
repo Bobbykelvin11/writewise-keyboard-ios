@@ -1632,8 +1632,8 @@ final class KeyboardModel: KeyGridDelegate, EmojiPanelDelegate {
             ui.replies = []
             ui.replyBusy = false
             ui.replyError = controller?.hasFullAccess == true
-                ? "Copy the message you want to answer (long-press it > Copy), then tap Reply. Good Morning and How's Your Day also work with no message."
-                : "Turn on Allow Full Access so WriteWise can read the message you copy, or type the message here. Good Morning and How's Your Day also work with no message."
+                ? "Copy the message you want to answer (long-press it > Copy), then tap Reply. Good Morning, How's Your Day, My Day Update and Greetings also work with no message."
+                : "Turn on Allow Full Access so WriteWise can read the message you copy, or type the message here. Good Morning, How's Your Day, My Day Update and Greetings also work with no message."
             return
         }
         // look-back: everything copied is remembered as "them", so the next reply knows the story

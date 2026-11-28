@@ -143,13 +143,13 @@ final class SharedStore {
     // MARK: AI Reply
     var replyStyleIDs: [String] {
         get {
-            let migrated = defaults.bool(forKey: "replyStylesV110")
+            let v110 = defaults.bool(forKey: "replyStylesV110")
+            let v1101 = defaults.bool(forKey: "replyStylesV1101")
             let stored = defaults.stringArray(forKey: "replyStyles")
-            let ids = ReplyCore.migrateEnabled(stored ?? ReplyCore.defaultSelection, alreadyMigrated: migrated)
-            if !migrated {
-                defaults.set(true, forKey: "replyStylesV110")
-                if stored != nil { defaults.set(ids, forKey: "replyStyles") }
-            }
+            let ids = ReplyCore.migrateEnabled(stored ?? ReplyCore.defaultSelection, migratedV110: v110, migratedV1101: v1101)
+            if !v110 { defaults.set(true, forKey: "replyStylesV110") }
+            if !v1101 { defaults.set(true, forKey: "replyStylesV1101") }
+            if stored != nil, !v110 || !v1101 { defaults.set(ids, forKey: "replyStyles") }
             return ids
         }
         set { defaults.set(ReplyCore.normalize(newValue), forKey: "replyStyles") }
