@@ -45,36 +45,54 @@ struct ToolbarView: View {
     }
 
     var body: some View {
-        HStack(spacing: 4) {
-            badge
-                .onTapGesture { model.toggleIssues() }
-                .onLongPressGesture(minimumDuration: 0.4, perform: { model.openSettings() })
-
+        // Grammarly layout, mirrored: mic then sparkle on the left, predictions in the middle, logo menu on the right.
+        HStack(spacing: 6) {
+            micButton
+            sparkleButton
             center
                 .frame(maxWidth: .infinity)
                 .clipped()
-
-            ToolIcon(system: "wand.and.stars", active: ui.panel == .assistant && ui.tab == .rewrite, pal: pal) {
-                model.openAssistant(.rewrite)
-            }
-            ToolIcon(system: "sparkles", active: ui.panel == .assistant && ui.tab == .ai, pal: pal) {
-                model.openAssistant(.ai)
-            }
-            ToolIcon(system: "arrowshape.turn.up.left.fill", badge: "sparkles", active: ui.panel == .reply, pal: pal) {
-                model.openReply()
-            }
-            ToolIcon(system: ui.panel == .dictation ? "checkmark" : "mic.fill", active: ui.panel == .dictation, pal: pal) {
-                model.micTapped()
-            }
+            badge
+                .onTapGesture { model.toggleAIMenu() }
+                .onLongPressGesture(minimumDuration: 0.4, perform: { model.openSettings() })
         }
         .padding(.horizontal, 6)
     }
 
+    /// White circular mic — opens WriteWise Dictate (iOS has no system mic API for third-party keyboards).
+    var micButton: some View {
+        Button(action: model.micHandoff) {
+            Image(systemName: ui.panel == .dictation ? "checkmark" : "mic.fill")
+                .font(.system(size: 14, weight: .bold))
+                .foregroundColor(Color(white: 0.12))
+                .frame(width: 30, height: 30)
+                .background(Circle().fill(Color.white).shadow(color: pal.cardShadow, radius: 0.5, y: 0.5))
+                .overlay(Circle().stroke(Color(white: 0.85), lineWidth: ui.isDark ? 0 : 0.5))
+        }
+        .buttonStyle(PressScale())
+        .accessibilityLabel("Dictate")
+    }
+
+    /// Grey circular sparkle — summarize the copied / selected message, or improve a draft.
+    var sparkleButton: some View {
+        Button(action: model.openSummary) {
+            Image(systemName: "sparkles")
+                .font(.system(size: 14, weight: .bold))
+                .foregroundColor(.white)
+                .frame(width: 30, height: 30)
+                .background(Circle().fill(Color(white: ui.isDark ? 0.42 : 0.62)).shadow(color: pal.cardShadow, radius: 0.5, y: 0.5))
+        }
+        .buttonStyle(PressScale())
+        .accessibilityLabel("Summarize and improve")
+    }
+
     var badge: some View {
         ZStack(alignment: .topTrailing) {
-            Circle().fill(Brand.accent)
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(Brand.accent)
                 .frame(width: 30, height: 30)
-                .overlay(Text("W").font(.system(size: 15, weight: .heavy, design: .rounded)).foregroundColor(.white))
+                .overlay(Text("W").font(.system(size: 16, weight: .heavy, design: .rounded)).foregroundColor(.white))
+                .shadow(color: pal.cardShadow, radius: 0.5, y: 0.5)
             if ui.issues.isEmpty {
                 Group {
                     if let t = ui.tone {
@@ -268,7 +286,7 @@ extension PromptBar {
         case .reply: return "How should I reply? e.g. make it sweeter, ask her out"
         case .ask:
             return ui.panel == .reply
-                ? "Ask AI to change the selected reply, or about the message…"
+                ? "Ask AI to change this reply, or about the message…"
                 : "Ask AI anything… the answer can be inserted"
         case .ai:
             if ui.tab == .ai && ui.replyMode { return "What should the reply say? (optional)" }
@@ -304,6 +322,8 @@ struct OverlayView: View {
             case .dictation: DictationOverlay(model: model, dict: dict, pal: pal)
             case .reply: ReplyPanel(model: model, ui: ui, pal: pal)
             case .settings: KeyboardSettingsPanel(model: model, ui: ui, pal: pal)
+            case .menu: AIMenuPanel(model: model, ui: ui, pal: pal)
+            case .summary: SummaryPanel(model: model, ui: ui, pal: pal)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -312,15 +332,17 @@ struct OverlayView: View {
     }
 }
 
-// MARK: AI Reply panel (your chosen styles, tap to insert)
+// MARK: AI Reply panel (one blended box; tap chips to combine styles)
 
 struct ReplyPanel: View {
     let model: KeyboardModel
     @ObservedObject var ui: UIState
     let pal: Palette
 
+    var visibleStyles: [ReplyStyle] { ReplyCore.styles.filter { ui.replyStyles.contains($0.id) } }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 5) {
+        VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 6) {
                 Image(systemName: "sparkles").font(.system(size: 13, weight: .bold)).foregroundColor(Brand.accent)
                 Image(systemName: "arrowshape.turn.up.left.fill").font(.system(size: 13, weight: .bold)).foregroundColor(Brand.accent)
@@ -333,12 +355,13 @@ struct ReplyPanel: View {
                         .padding(.horizontal, 9).padding(.vertical, 5)
                         .background(Capsule().fill(Brand.accent.opacity(0.14)))
                         .foregroundColor(Brand.accent)
-                }.buttonStyle(PressScale()).disabled(ui.replyBusy)
+                }
+                .buttonStyle(PressScale())
+                .disabled(ui.replyBusy || ui.replyBlendIDs.isEmpty)
                 Button(action: model.closePanel) {
                     Image(systemName: "xmark.circle.fill").font(.system(size: 20)).foregroundColor(pal.subtle)
                 }.buttonStyle(PressScale())
             }
-            // style chips (on styles only, row scrolls; turn styles on/off in Settings or hold the W badge)
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 5) {
                     Button(action: model.editReplyInstruction) {
@@ -355,16 +378,16 @@ struct ReplyPanel: View {
                                 .padding(6).background(Circle().fill(pal.card))
                         }.buttonStyle(PressScale())
                     }
-                    ForEach(ReplyCore.styles.filter { ui.replyStyles.contains($0.id) }, id: \.id) { s in
-                        let selected = ui.selectedReplyID == s.id
-                        Button { model.selectReply(s.id) } label: {
+                    ForEach(visibleStyles, id: \.id) { s in
+                        let on = ui.replyBlendIDs.contains(s.id)
+                        Button { model.toggleBlendStyle(s.id) } label: {
                             HStack(spacing: 3) {
                                 Image(systemName: s.icon).font(.system(size: 10, weight: .bold))
                                 Text(s.title).font(.system(size: 12, weight: .semibold))
                             }
                             .padding(.horizontal, 9).padding(.vertical, 5)
-                            .background(Capsule().fill(selected ? Brand.accent : pal.card))
-                            .foregroundColor(selected ? .white : pal.text)
+                            .background(Capsule().fill(on ? Brand.accent : pal.card))
+                            .foregroundColor(on ? .white : pal.text)
                         }.buttonStyle(PressScale())
                     }
                     if ui.convoCount > 0 {
@@ -378,7 +401,6 @@ struct ReplyPanel: View {
                     }
                 }
             }
-            // Feature Order tools (everything except Reply) — apply to the selected draft, or the copied message
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 5) {
                     ForEach(AITool.replyPanelTools(ui.toolOrder)) { t in
@@ -443,59 +465,235 @@ struct ReplyPanel: View {
             if let te = ui.replyToolError {
                 Text(te).font(.system(size: 12)).foregroundColor(.red).lineLimit(3)
             }
-            if let e = ui.replyError {
-                Spacer(minLength: 0)
-                HStack(spacing: 8) {
-                    Image(systemName: "doc.on.clipboard").font(.system(size: 22)).foregroundColor(Brand.accent)
-                    Text(e).font(.system(size: 13, weight: .medium)).foregroundColor(pal.text)
+            replyBox
+            HStack(spacing: 8) {
+                Button(action: model.insertCurrentReply) {
+                    Label("Insert", systemImage: "text.insert")
+                        .font(.system(size: 13, weight: .semibold))
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 9)
+                        .background(Capsule().fill(ui.replyText.isEmpty ? pal.card : Brand.accent))
+                        .foregroundColor(ui.replyText.isEmpty ? pal.subtle : .white)
                 }
-                .frame(maxWidth: .infinity)
-                Spacer(minLength: 0)
-            } else {
+                .buttonStyle(PressScale())
+                .disabled(ui.replyText.isEmpty || ui.replyBusy)
+                Button(action: model.copyCurrentReply) {
+                    Label("Copy", systemImage: "doc.on.doc")
+                        .font(.system(size: 13, weight: .semibold))
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 9)
+                        .background(Capsule().fill(pal.card))
+                        .foregroundColor(ui.replyText.isEmpty ? pal.subtle : pal.text)
+                }
+                .buttonStyle(PressScale())
+                .disabled(ui.replyText.isEmpty || ui.replyBusy)
+            }
+            if !ui.replyEngine.isEmpty {
+                Text("\(ui.replyEngine) · \(ui.convoCount > 1 ? "remembers \(ui.convoCount) messages" : "from the \(ui.replyFrom)") · tap styles to blend into one reply")
+                    .font(.system(size: 10)).foregroundColor(pal.subtle).lineLimit(2)
+            }
+        }
+        .padding(8)
+    }
+
+    var replyBox: some View {
+        ZStack {
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .fill(pal.card)
+                .shadow(color: pal.cardShadow, radius: 1, y: 1)
+            if ui.replyBusy && ui.replyText.isEmpty {
+                HStack(spacing: 8) {
+                    ProgressView().scaleEffect(0.8)
+                    Text("Writing…").font(.system(size: 14)).foregroundColor(pal.subtle)
+                }
+            } else if !ui.replyText.isEmpty {
                 ScrollView(showsIndicators: false) {
-                    VStack(spacing: 6) {
-                        ForEach(ui.replies) { card in
-                            let selected = ui.selectedReplyID == card.id
-                            HStack(alignment: .top, spacing: 8) {
-                                Button { model.selectReply(card.id) } label: {
-                                    VStack(spacing: 2) {
-                                        Image(systemName: card.icon).font(.system(size: 13, weight: .bold))
-                                        Text(card.title).font(.system(size: 9, weight: .bold)).multilineTextAlignment(.center)
-                                    }
-                                    .foregroundColor(Brand.accent)
-                                    .frame(width: 62)
-                                }.buttonStyle(PressScale())
-                                if card.text.isEmpty || (ui.replyToolBusy && selected) {
-                                    HStack(spacing: 6) {
-                                        ProgressView().scaleEffect(0.7)
-                                        Text(card.text.isEmpty ? "Writing…" : "Updating…").font(.system(size: 14)).foregroundColor(pal.subtle)
-                                    }
-                                    Spacer(minLength: 0)
-                                } else {
-                                    Button { model.insertReply(card) } label: {
-                                        Text(card.text)
-                                            .font(.system(size: 14, weight: .medium))
-                                            .foregroundColor(pal.text)
-                                            .multilineTextAlignment(.leading)
-                                            .frame(maxWidth: .infinity, alignment: .leading)
-                                            .fixedSize(horizontal: false, vertical: true)
-                                    }
-                                    .buttonStyle(PressScale())
-                                }
-                            }
-                            .padding(.horizontal, 8).padding(.vertical, 8)
-                            .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(pal.card)
-                                .shadow(color: pal.cardShadow, radius: 1, y: 1))
-                            .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                .stroke(selected && !card.text.isEmpty ? Brand.accent : Color.clear, lineWidth: 1.5))
-                            .disabled(card.text.isEmpty && !ui.replyToolBusy)
-                        }
+                    Text(ui.replyText)
+                        .font(.system(size: 15, weight: .medium))
+                        .foregroundColor(pal.text)
+                        .multilineTextAlignment(.leading)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(12)
+                }
+                if ui.replyBusy {
+                    VStack {
+                        HStack { Spacer(); ProgressView().scaleEffect(0.7).padding(8) }
+                        Spacer()
                     }
                 }
-                if !ui.replyEngine.isEmpty {
-                    Text("\(ui.replyEngine) · \(ui.convoCount > 1 ? "remembers \(ui.convoCount) messages" : "from the \(ui.replyFrom)") · tap a reply to insert · tap a tool to change the selected one")
-                        .font(.system(size: 10)).foregroundColor(pal.subtle).lineLimit(2)
+            } else if let e = ui.replyError {
+                Text(e)
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundColor(pal.subtle)
+                    .multilineTextAlignment(.center)
+                    .padding(12)
+            } else {
+                Text("Pick a style above")
+                    .font(.system(size: 15, weight: .medium))
+                    .foregroundColor(pal.subtle)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+}
+
+// MARK: Logo menu (Feature Order tools as a tidy vertical list)
+
+struct AIMenuPanel: View {
+    let model: KeyboardModel
+    @ObservedObject var ui: UIState
+    let pal: Palette
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 8) {
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .fill(Brand.accent)
+                    .frame(width: 22, height: 22)
+                    .overlay(Text("W").font(.system(size: 12, weight: .heavy, design: .rounded)).foregroundColor(.white))
+                Text("WriteWise").font(.system(size: 16, weight: .bold)).foregroundColor(pal.text)
+                Spacer()
+                Button(action: model.closePanel) {
+                    Image(systemName: "xmark.circle.fill").font(.system(size: 20)).foregroundColor(pal.subtle)
+                }.buttonStyle(PressScale())
+            }
+            .padding(.horizontal, 12).padding(.top, 8).padding(.bottom, 6)
+            ScrollView(showsIndicators: false) {
+                VStack(spacing: 0) {
+                    ForEach(ui.toolOrder) { t in
+                        menuRow(title: t.title, icon: t.icon) { model.chooseMenuTool(t) }
+                    }
+                    menuDivider
+                    menuRow(title: "Voice typing", icon: "mic.fill", accent: false) { model.micTapped() }
+                    menuRow(title: ui.issues.isEmpty ? "Writing issues" : "Writing issues (\(ui.issues.count))",
+                            icon: "checkmark.seal.fill", accent: false) { model.toggleIssues() }
+                    menuRow(title: "Keyboard settings", icon: "gearshape.fill", accent: false) { model.openSettings() }
+                    menuRow(title: "Rewrite", icon: "wand.and.stars", accent: false) { model.openAssistant(.rewrite) }
+                    menuRow(title: "AI Write", icon: "square.and.pencil", accent: false) { model.openAssistant(.ai) }
                 }
+            }
+        }
+        .padding(.bottom, 6)
+    }
+
+    var menuDivider: some View {
+        Rectangle().fill(pal.subtle.opacity(0.18)).frame(height: 0.5).padding(.vertical, 4).padding(.horizontal, 12)
+    }
+
+    func menuRow(title: String, icon: String, accent: Bool = true, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 12) {
+                Image(systemName: icon)
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundColor(.white)
+                    .frame(width: 28, height: 28)
+                    .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(accent ? Brand.accent : Color(white: ui.isDark ? 0.38 : 0.62)))
+                Text(title).font(.system(size: 16, weight: .medium)).foregroundColor(pal.text)
+                Spacer()
+                Image(systemName: "chevron.right").font(.system(size: 11, weight: .semibold)).foregroundColor(pal.subtle)
+            }
+            .padding(.horizontal, 12).padding(.vertical, 9)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(PressScale())
+    }
+}
+
+// MARK: Sparkle summarize / improve card
+
+struct SummaryPanel: View {
+    let model: KeyboardModel
+    @ObservedObject var ui: UIState
+    let pal: Palette
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 6) {
+                Image(systemName: "sparkles").font(.system(size: 13, weight: .bold)).foregroundColor(Brand.accent)
+                Text("Summarize").font(.system(size: 14, weight: .semibold)).foregroundColor(pal.text)
+                Spacer()
+                Button(action: model.closePanel) {
+                    Image(systemName: "xmark.circle.fill").font(.system(size: 20)).foregroundColor(pal.subtle)
+                }.buttonStyle(PressScale())
+            }
+            ZStack {
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .fill(pal.card)
+                    .shadow(color: pal.cardShadow, radius: 1, y: 1)
+                if ui.summaryBusy && ui.summaryText.isEmpty {
+                    HStack(spacing: 8) {
+                        ProgressView().scaleEffect(0.8)
+                        Text("Writing…").font(.system(size: 14)).foregroundColor(pal.subtle)
+                    }
+                } else if !ui.summaryText.isEmpty {
+                    ScrollView(showsIndicators: false) {
+                        Text(ui.summaryText)
+                            .font(.system(size: 15, weight: .medium))
+                            .foregroundColor(pal.text)
+                            .multilineTextAlignment(.leading)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(12)
+                    }
+                    if ui.summaryBusy {
+                        VStack {
+                            HStack { Spacer(); ProgressView().scaleEffect(0.7).padding(8) }
+                            Spacer()
+                        }
+                    }
+                } else if let e = ui.summaryError {
+                    Text(e)
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundColor(pal.subtle)
+                        .multilineTextAlignment(.center)
+                        .padding(12)
+                } else {
+                    Text("Summarize a copied or selected message.")
+                        .font(.system(size: 15, weight: .medium))
+                        .foregroundColor(pal.subtle)
+                        .multilineTextAlignment(.center)
+                        .padding(12)
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            if let e = ui.summaryError, !ui.summaryText.isEmpty {
+                Text(e).font(.system(size: 12)).foregroundColor(.red).lineLimit(3)
+            }
+            if ui.summaryCanImprove {
+                Button(action: model.improveDraft) {
+                    Label("Improve my draft", systemImage: "wand.and.stars")
+                        .font(.system(size: 13, weight: .semibold))
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 9)
+                        .background(Capsule().fill(Brand.accent.opacity(0.14)))
+                        .foregroundColor(Brand.accent)
+                }
+                .buttonStyle(PressScale())
+                .disabled(ui.summaryBusy)
+            }
+            HStack(spacing: 8) {
+                Button(action: model.insertSummary) {
+                    Label("Insert", systemImage: "text.insert")
+                        .font(.system(size: 13, weight: .semibold))
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 9)
+                        .background(Capsule().fill(ui.summaryText.isEmpty ? pal.card : Brand.accent))
+                        .foregroundColor(ui.summaryText.isEmpty ? pal.subtle : .white)
+                }
+                .buttonStyle(PressScale())
+                .disabled(ui.summaryText.isEmpty || ui.summaryBusy)
+                Button(action: model.copySummary) {
+                    Label("Copy", systemImage: "doc.on.doc")
+                        .font(.system(size: 13, weight: .semibold))
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 9)
+                        .background(Capsule().fill(pal.card))
+                        .foregroundColor(ui.summaryText.isEmpty ? pal.subtle : pal.text)
+                }
+                .buttonStyle(PressScale())
+                .disabled(ui.summaryText.isEmpty || ui.summaryBusy)
+            }
+            if !ui.summaryEngine.isEmpty {
+                Text(ui.summaryEngine).font(.system(size: 10)).foregroundColor(pal.subtle).lineLimit(1)
             }
         }
         .padding(8)
@@ -606,7 +804,7 @@ struct KeyboardSettingsPanel: View {
                         }
                     }
                     .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(pal.card))
-                    Text("Styles that are on appear as chips in the AI Reply panel. Styles that are off stay listed here.")
+                    Text("Styles that are on appear as chips in the AI Reply panel. Tap chips to blend them into one reply. Styles that are off stay listed here.")
                         .font(.system(size: 11)).foregroundColor(pal.subtle)
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .padding(.top, 6)
