@@ -107,9 +107,16 @@ final class UIState: ObservableObject {
     @Published var summaryBusy = false
     @Published var summaryError: String?
     @Published var summaryCanImprove = false
-    /// The text the open panel will act on (selection, then draft, then copied message).
+    /// The text the open panel will act on (selection, then the field draft).
     @Published var sourceText = ""
     @Published var sourceKind: TextSourceKind = .empty
+    @Published var autoGrammarOn = true
+    @Published var voiceMode: VoiceMode = .cleanEnglish
+    @Published var sparkleBusy = false
+    /// Shown in the compact strip above the keys after sparkle or Auto Grammar.
+    @Published var undoVisible = false
+    @Published var undoLabel = "Undo"
+    @Published var undoIsFixed = false
 }
 
 
@@ -123,7 +130,12 @@ final class DictationState: ObservableObject {
     @Published var level: CGFloat = 0
     @Published var levels: [CGFloat] = Array(repeating: 0.05, count: 28)
     @Published var polish = SharedStore.shared.polishDictation { didSet { SharedStore.shared.polishDictation = polish } }
+    @Published var voiceMode: VoiceMode = SharedStore.shared.voiceMode {
+        didSet { SharedStore.shared.voiceMode = voiceMode }
+    }
     @Published var onDevice = false
+    /// Finished transcript waiting for Insert (already repaired / cleaned).
+    @Published var readyText = ""
 
     func reset() {
         phase = .starting
@@ -184,6 +196,7 @@ final class KeyboardModel: KeyGridDelegate, EmojiPanelDelegate {
     private var toastWork: DispatchWorkItem?
     // cached settings (read once per appearance, not per keystroke)
     private var sHaptics = true, sSound = false, sAutocorrect = true, sAutoCap = true, sDoubleSpace = true, sLive = true, sTone = true
+    private var sAutoGrammar = true
     private var sTheme: AppTheme = .system
     private var sBold = true
     private var sUpper = true
@@ -201,6 +214,10 @@ final class KeyboardModel: KeyGridDelegate, EmojiPanelDelegate {
         applyPrefs()
         sLive = store.liveChecks
         sTone = store.showTone
+        sAutoGrammar = store.autoGrammar
+        ui.autoGrammarOn = store.autoGrammar
+        ui.voiceMode = store.voiceMode
+        dict.voiceMode = store.voiceMode
         sTheme = store.theme
         sBold = store.boldKeys
         sKeySize = store.keySize
@@ -301,6 +318,17 @@ final class KeyboardModel: KeyGridDelegate, EmojiPanelDelegate {
     func setBoldKeys(_ on: Bool) { store.boldKeys = on; sBold = on; applyLook() }
     func setEmojiSuggestions(_ on: Bool) { setPref(.suggestEmojis, on) }
     func setAutocorrect(_ on: Bool) { setPref(.autocorrection, on) }
+    func setAutoGrammar(_ on: Bool) {
+        store.autoGrammar = on
+        sAutoGrammar = on
+        ui.autoGrammarOn = on
+        if !on { grammarWork?.cancel(); grammarGen.next() }
+    }
+    func setVoiceMode(_ mode: VoiceMode) {
+        store.voiceMode = mode
+        ui.voiceMode = mode
+        dict.voiceMode = mode
+    }
 
     // MARK: v1.8 toggles
 
@@ -462,6 +490,7 @@ final class KeyboardModel: KeyGridDelegate, EmojiPanelDelegate {
             self.syncContext()
             self.refreshEnvironment()
             self.scheduleCheck()
+            self.armVoiceEditWatch()
         }
     }
     private var hostChangePending = false
@@ -582,6 +611,8 @@ final class KeyboardModel: KeyGridDelegate, EmojiPanelDelegate {
             return
         }
         guard proxy != nil else { return }
+        dismissUndoIfTyping()
+        armVoiceEditWatch()
         let isBoundary = s == " " || s == "\n" || (s.count == 1 && ".,!?;:".contains(s))
         var lateWord: String?
         if isBoundary && sAutocorrect && fieldAutocorrectOK {
@@ -608,6 +639,7 @@ final class KeyboardModel: KeyGridDelegate, EmojiPanelDelegate {
         }
         if let w = lateWord { autocorrectLate(word: w, boundary: s) }
         scheduleCheck()
+        scheduleAutoGrammar(after: s)
     }
 
     func gridReplaceLast(with s: String) {
@@ -1292,17 +1324,13 @@ final class KeyboardModel: KeyGridDelegate, EmojiPanelDelegate {
         refreshEnvironment()
     }
 
-    /// Selection in the field, else the visible draft around the cursor, else a copied message.
+    /// Selection in the field, else the visible draft around the cursor. Sparkle and menu tools never use the clipboard.
     func currentSource() -> (text: String, kind: TextSourceKind) {
         if let sel = proxy?.selectedText?.trimmingCharacters(in: .whitespacesAndNewlines), !sel.isEmpty {
             return (sel, .selected)
         }
         let draft = fieldText()
         if !draft.isEmpty { return (draft, .draft) }
-        if controller?.hasFullAccess == true, UIPasteboard.general.hasStrings,
-           let c = UIPasteboard.general.string?.trimmingCharacters(in: .whitespacesAndNewlines), !c.isEmpty {
-            return (c, .copied)
-        }
         return ("", .empty)
     }
 
@@ -1618,23 +1646,20 @@ final class KeyboardModel: KeyGridDelegate, EmojiPanelDelegate {
         setPanel(.none)
     }
 
-    /// Replace the selection, or the visible draft around the cursor, with `text`.
-    /// Keyboards only see a limited window of text, so a long field may not be fully replaced.
+    /// Replace the selection, or as much of the field as the host will let us walk, with `text`.
+    /// Keyboards only see a limited window of text, so a very long field may not be fully replaced.
     func replaceField(with text: String) {
+        replaceField(with: text, selectionOnly: (proxy?.selectedText?.isEmpty == false))
+    }
+
+    func replaceField(with text: String, selectionOnly: Bool) {
         guard let p = proxy else { return }
-        if let sel = p.selectedText, !sel.isEmpty {
+        if selectionOnly, let sel = p.selectedText, !sel.isEmpty {
             p.insertText(text)
         } else {
-            let before = p.documentContextBeforeInput ?? ""
-            let after = p.documentContextAfterInput ?? ""
-            let total = before.count + after.count
-            if total == 0 {
-                p.insertText(text)
-            } else {
-                if !after.isEmpty { p.adjustTextPosition(byCharacterOffset: after.count) }
-                for _ in 0..<total { p.deleteBackward() }
-                p.insertText(text)
-            }
+            _ = gatherField(moveOnly: false)
+            eraseFieldFromEnd(p)
+            if !text.isEmpty { p.insertText(text) }
         }
         updateAutoShift()
         syncContext()
@@ -1713,7 +1738,7 @@ final class KeyboardModel: KeyGridDelegate, EmojiPanelDelegate {
             .trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    /// Same order as the Your text preview: selection, then the draft in the field, then a copied message.
+    /// Field text first. Reply may also use a copied message or the saved conversation if the field is empty.
     private func replySourceText() -> (text: String, from: String) {
         let s = currentSource()
         switch s.kind {
@@ -1721,6 +1746,10 @@ final class KeyboardModel: KeyGridDelegate, EmojiPanelDelegate {
         case .draft: return (s.text, "text in this field")
         case .copied: return (s.text, "copied message")
         case .empty:
+            if controller?.hasFullAccess == true, UIPasteboard.general.hasStrings,
+               let c = UIPasteboard.general.string?.trimmingCharacters(in: .whitespacesAndNewlines), !c.isEmpty {
+                return (c, "copied message")
+            }
             if let last = store.conversation.last(where: { $0.who == "them" }) { return (last.text, "conversation so far") }
             return ("", "")
         }
@@ -2117,11 +2146,24 @@ final class KeyboardModel: KeyGridDelegate, EmojiPanelDelegate {
 
     private func dictationFinished(_ text: String) {
         dictation = nil
-        let clean = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !clean.isEmpty {
-            insertSmart(dict.polish ? RewriteEngine.polishDictation(clean) : clean)
+        let raw = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !raw.isEmpty else { setPanel(.none); return }
+        dict.phase = .finishing
+        dict.readyText = ""
+        let mode = store.voiceMode
+        let allow = controller?.hasFullAccess ?? false
+        let polish = dict.polish
+        Task { [weak self] in
+            let prepared = await self?.prepareTranscript(raw, mode: mode, polish: polish, allowNetwork: allow) ?? raw
+            await MainActor.run {
+                guard let self = self else { return }
+                self.dict.readyText = prepared
+                self.dict.transcript = prepared
+                self.dict.phase = .listening
+                self.setPanel(.dictation)
+                self.showToast(mode == .nigerian ? "Voice ready — Insert keeps your words" : "Voice ready — Insert")
+            }
         }
-        setPanel(.none)
     }
 
     /// Frees the hidden web view (and its memory) when the keyboard goes away.
@@ -2194,34 +2236,8 @@ final class KeyboardModel: KeyGridDelegate, EmojiPanelDelegate {
 
     private var lastSummary: (WriteAction, String, String)?
 
-    /// Sparkle button: summarize the selected / typed text (or a copied message if the field is empty).
-    func openSummary() {
-        gridFeedback()
-        if ui.panel == .summary { setPanel(.none); return }
-        if ui.panel == .dictation { cancelDictation() }
-        ui.summaryText = ""
-        ui.summaryEngine = ""
-        ui.summaryError = nil
-        setPanel(.summary)
-        let s = currentSource()
-        ui.sourceText = s.text
-        ui.sourceKind = s.kind
-        ui.summaryCanImprove = !fieldText().isEmpty
-        let label: String
-        switch s.kind {
-        case .selected: label = "selected text"
-        case .draft: label = "your draft"
-        case .copied: label = "copied message"
-        case .empty: label = ""
-        }
-        guard !s.text.isEmpty else {
-            ui.summaryError = ui.summaryCanImprove
-                ? "Type or select some text to summarize, or tap Improve my draft."
-                : "Type or select some text, or copy a message first."
-            return
-        }
-        runSummary(.summarize, text: s.text, note: label)
-    }
+    /// Sparkle: improve/fix, or summarize if long, and write the result directly into the host field.
+    func openSummary() { sparkleTapped() }
 
     func improveDraft() {
         gridFeedback()
@@ -2279,5 +2295,325 @@ final class KeyboardModel: KeyGridDelegate, EmojiPanelDelegate {
 
     func copySummary() {
         copyOutput(ui.summaryText, errorSlot: .summary)
+    }
+
+    // MARK: Field walk (long pasted text)
+
+    private func utf16Len(_ s: String) -> Int { (s as NSString).length }
+
+    /// Walk the caret as far as the host allows so we can read (and later replace) more than one context window.
+    /// Leaves the caret at the end of the reachable text. Returns the gathered string.
+    @discardableResult
+    func gatherField(moveOnly: Bool = false) -> (text: String, selected: Bool) {
+        guard let p = proxy else { return ("", false) }
+        if !moveOnly, let sel = p.selectedText, !sel.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return (sel, true)
+        }
+        // Walk back to the start, collecting unique windows.
+        var head: [String] = []
+        for _ in 0..<40 {
+            let before = p.documentContextBeforeInput ?? ""
+            if before.isEmpty { break }
+            let n = utf16Len(before)
+            if n == 0 { break }
+            head.append(before)
+            p.adjustTextPosition(byCharacterOffset: -n)
+            let now = p.documentContextBeforeInput ?? ""
+            if now.isEmpty || now == before { break }
+        }
+        // Walk forward to the end.
+        var tail: [String] = []
+        for _ in 0..<40 {
+            let after = p.documentContextAfterInput ?? ""
+            if after.isEmpty { break }
+            let n = utf16Len(after)
+            if n == 0 { break }
+            tail.append(after)
+            p.adjustTextPosition(byCharacterOffset: n)
+            let now = p.documentContextAfterInput ?? ""
+            if now.isEmpty || now == after { break }
+        }
+        return (head.reversed().joined() + tail.joined(), false)
+    }
+
+    private func eraseFieldFromEnd(_ p: UITextDocumentProxy) {
+        for _ in 0..<80 {
+            let before = p.documentContextBeforeInput ?? ""
+            if before.isEmpty { break }
+            let n = before.count
+            if n == 0 { break }
+            for _ in 0..<n { p.deleteBackward() }
+            let now = p.documentContextBeforeInput ?? ""
+            if now == before { break }
+        }
+    }
+
+    // MARK: Sparkle — write into the host field
+
+    private let sparkleGen = Generation()
+    private var sparkleOriginal: String?
+    private var sparkleWritten = ""
+    private var sparkleSelectionOnly = false
+    private var undoOriginal: String?
+    private var undoSelectionOnly = false
+
+    func sparkleTapped() {
+        gridFeedback()
+        if ui.panel == .dictation { cancelDictation() }
+        if ui.panel != .none { setPanel(.none) }
+        let gathered = gatherField()
+        let visible = gathered.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !visible.isEmpty else {
+            showToast("Type or paste some text in the message field first")
+            return
+        }
+        if sparkleOriginal == nil { sparkleOriginal = visible }
+        let source = sparkleOriginal ?? visible
+        let long = source.count >= 280 || source.split(whereSeparator: { $0 == "\n" }).count >= 5
+        let action: WriteAction = long ? .summarize : .improve
+        if undoOriginal == nil { undoOriginal = visible }
+        undoSelectionOnly = gathered.selected
+        sparkleSelectionOnly = gathered.selected
+        sparkleWritten = ""
+        ui.sparkleBusy = true
+        ui.undoVisible = false
+        controller?.layoutForState()
+        let g = sparkleGen.next()
+        let allow = controller?.hasFullAccess ?? false
+        let state = ui
+        Task { [weak self] in
+            do {
+                _ = try await AIService.runStreaming(action, text: source, allowNetwork: allow) { chunk, _ in
+                    self?.writeSparkleChunk(chunk, gen: g)
+                }
+                await MainActor.run {
+                    guard let self = self, self.sparkleGen.isCurrent(g) else { return }
+                    state.sparkleBusy = false
+                    self.presentUndo(label: long ? "Summarized" : "Improved", isFixed: false)
+                }
+            } catch {
+                let msg = error.localizedDescription
+                await MainActor.run {
+                    guard let self = self, self.sparkleGen.isCurrent(g) else { return }
+                    state.sparkleBusy = false
+                    self.showToast(msg)
+                }
+            }
+        }
+    }
+
+    private func writeSparkleChunk(_ chunk: String, gen: Int) {
+        guard sparkleGen.isCurrent(gen), let p = proxy else { return }
+        let t = chunk
+        guard !t.isEmpty else { return }
+        if sparkleWritten.isEmpty {
+            replaceField(with: t, selectionOnly: sparkleSelectionOnly)
+            sparkleWritten = t
+            return
+        }
+        if t.hasPrefix(sparkleWritten) {
+            let suffix = String(t.dropFirst(sparkleWritten.count))
+            if !suffix.isEmpty {
+                p.insertText(suffix)
+                sparkleWritten = t
+            }
+        } else {
+            for _ in 0..<sparkleWritten.count { p.deleteBackward() }
+            p.insertText(t)
+            sparkleWritten = t
+        }
+        lastOwnEdit = CACurrentMediaTime()
+    }
+
+    func presentUndo(label: String, isFixed: Bool) {
+        ui.undoLabel = label
+        ui.undoIsFixed = isFixed
+        ui.undoVisible = undoOriginal != nil
+        controller?.layoutForState()
+    }
+
+    func undoLastChange() {
+        gridFeedback()
+        guard let orig = undoOriginal else { return }
+        sparkleGen.next()
+        ui.sparkleBusy = false
+        replaceField(with: orig, selectionOnly: undoSelectionOnly)
+        clearUndo()
+        sparkleOriginal = nil
+        sparkleWritten = ""
+        showToast("Undone")
+    }
+
+    func clearUndo() {
+        undoOriginal = nil
+        ui.undoVisible = false
+        controller?.layoutForState()
+    }
+
+    func dismissUndoIfTyping() {
+        if sparkleOriginal != nil { sparkleOriginal = nil }
+        if ui.undoVisible || undoOriginal != nil { clearUndo() }
+    }
+
+    func applyPreviewResult() {
+        gridFeedback()
+        if ui.panel == .reply {
+            let t = ui.replyText.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !t.isEmpty else { return }
+            if ui.sourceKind.isInField { replaceField(with: t) } else { insertSmart(t) }
+            setPanel(.none)
+            return
+        }
+        if let r = ui.result, !r.isEmpty {
+            replaceWithResult()
+            return
+        }
+        if !ui.summaryText.isEmpty { replaceSummary() }
+    }
+
+    // MARK: Voice transcript insert + My Voice
+
+    private var lastVoiceInsert: (text: String, at: CFTimeInterval)?
+    private var voiceEditWork: DispatchWorkItem?
+
+    func prepareTranscript(_ raw: String, mode: VoiceMode, polish: Bool, allowNetwork: Bool) async -> String {
+        let custom = store.voiceCorrections + store.voiceMemory.corrections
+        let repaired = PidginEnglish.repair(raw, custom: custom)
+        switch mode {
+        case .nigerian:
+            return polish ? DictationPolish.polish(repaired) : repaired
+        case .cleanEnglish:
+            var out = await AIService.cleanSpoken(repaired, allowNetwork: allowNetwork)
+            if sAutoGrammar, !PidginEnglish.looksLikePidgin(out) {
+                let fixed = AutoGrammar.correct(out, addEndPunctuation: AutoGrammar.looksComplete(out))
+                if AutoGrammar.isConservativeChange(out, fixed) { out = fixed }
+            }
+            return out
+        }
+    }
+
+    func insertReadyTranscript() {
+        gridFeedback()
+        let t = dict.readyText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !t.isEmpty else { return }
+        insertSmart(t)
+        store.updateVoiceMemory { $0.noteUsed(t) }
+        lastVoiceInsert = (t, CACurrentMediaTime())
+        dict.readyText = ""
+        dict.reset()
+        setPanel(.none)
+        armVoiceEditWatch()
+    }
+
+    func armVoiceEditWatch() {
+        guard lastVoiceInsert != nil else { return }
+        voiceEditWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in self?.captureVoiceEdit() }
+        voiceEditWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.4, execute: work)
+    }
+
+    private func captureVoiceEdit() {
+        guard let last = lastVoiceInsert else { return }
+        let elapsed = CACurrentMediaTime() - last.at
+        if elapsed < 2.0 {
+            armVoiceEditWatch()
+            return
+        }
+        if elapsed > 8 {
+            lastVoiceInsert = nil
+            return
+        }
+        let before = proxy?.documentContextBeforeInput ?? ""
+        if before.hasSuffix(last.text) || before.hasSuffix(last.text + " ") || before.contains(last.text) {
+            lastVoiceInsert = nil
+            return
+        }
+        let edited = String(before.suffix(max(last.text.count + 48, 24)))
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if !edited.isEmpty, edited != last.text, edited.count < 400 {
+            store.updateVoiceMemory { $0.noteCorrection(from: last.text, to: edited) }
+        }
+        lastVoiceInsert = nil
+    }
+
+    // MARK: Auto Grammar
+
+    private let grammarGen = Generation()
+    private var grammarWork: DispatchWorkItem?
+
+    func scheduleAutoGrammar(after typed: String) {
+        guard sAutoGrammar, store.voiceMode != .nigerian else { return }
+        grammarWork?.cancel()
+        let before = proxy?.documentContextBeforeInput ?? ""
+        let last = typed.last ?? before.last
+        let terminator = last.map { ".!?\n".contains($0) } ?? false
+        let space = last == " "
+        guard terminator || space else { return }
+        let idle = space && !terminator
+        guard AutoGrammar.targetSentence(beforeCursor: before, idleAfterSpace: idle) != nil else { return }
+        let delay: TimeInterval = terminator ? 0.15 : 1.2
+        let snap = before
+        let g = grammarGen.next()
+        let work = DispatchWorkItem { [weak self] in
+            self?.runAutoGrammar(snapshot: snap, idle: idle, gen: g)
+        }
+        grammarWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+    }
+
+    private func runAutoGrammar(snapshot: String, idle: Bool, gen: Int) {
+        guard sAutoGrammar, store.voiceMode != .nigerian, grammarGen.isCurrent(gen) else { return }
+        let current = proxy?.documentContextBeforeInput ?? ""
+        guard current == snapshot else { return }
+        bgQueue.async { [weak self] in
+            guard let self = self else { return }
+            guard let target = AutoGrammar.targetSentence(beforeCursor: snapshot, idleAfterSpace: idle) else { return }
+            if PidginEnglish.looksLikePidgin(target.text) { return }
+            let fixedSent = AutoGrammar.correct(target.text, addEndPunctuation: target.addPunct)
+            let newSent: String
+            if AutoGrammar.isConservativeChange(target.text, fixedSent) {
+                newSent = fixedSent
+            } else if fixedSent == target.text {
+                newSent = target.text
+            } else {
+                return
+            }
+            let offlineChanged = newSent != target.text
+            let apply: (String) -> Void = { sent in
+                DispatchQueue.main.async {
+                    self.applyAutoGrammar(snapshot: snapshot, sentence: target.text, trailing: target.trailing, replacement: sent, gen: gen)
+                }
+            }
+            if offlineChanged {
+                apply(newSent)
+                return
+            }
+            // Optional on-device pass only when offline made no change, and only if conservative.
+            if AIService.onDeviceAvailable {
+                Task {
+                    let out = try? await AIService.run(.fixGrammar, text: target.text, allowNetwork: false)
+                    let cand = out?.text.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                    guard !cand.isEmpty, AutoGrammar.isConservativeChange(target.text, cand) else { return }
+                    apply(cand)
+                }
+            }
+        }
+    }
+
+    private func applyAutoGrammar(snapshot: String, sentence: String, trailing: String, replacement: String, gen: Int) {
+        guard sAutoGrammar, grammarGen.isCurrent(gen), let p = proxy else { return }
+        let now = p.documentContextBeforeInput ?? ""
+        guard now == snapshot else { return }
+        guard replacement != sentence else { return }
+        // Delete the sentence + trailing whitespace (cursor is at the end of snapshot).
+        let drop = sentence + trailing
+        for _ in 0..<drop.count { p.deleteBackward() }
+        p.insertText(replacement + trailing)
+        lastOwnEdit = CACurrentMediaTime()
+        syncContext()
+        undoOriginal = snapshot
+        undoSelectionOnly = false
+        presentUndo(label: "Fixed", isFixed: true)
     }
 }

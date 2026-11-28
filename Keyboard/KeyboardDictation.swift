@@ -73,8 +73,26 @@ final class KeyboardDictation {
     private var completion: ((String) -> Void)?
     private var lastLevel: CFTimeInterval = 0
     private(set) var log: [String] = []
-    /// Your personal dictionary words help the recognizer spell names and slang right.
-    private lazy var contextual: [String] = Array(SharedStore.shared.personalWords.prefix(100))
+    /// Pidgin phrases, My words, My Voice and the personal dictionary help the recognizer.
+    private var contextual: [String] { Self.recognizerHints(SharedStore.shared) }
+
+    /// Nigerian English first (en-NG), then US English, then the system locale.
+    static func preferredRecognizer() -> SFSpeechRecognizer? {
+        for id in ["en-NG", "en_NG"] {
+            if let r = SFSpeechRecognizer(locale: Locale(identifier: id)), r.isAvailable { return r }
+        }
+        if let r = SFSpeechRecognizer(locale: Locale(identifier: "en-US")), r.isAvailable { return r }
+        if let r = SFSpeechRecognizer(locale: Locale.current), r.isAvailable { return r }
+        return SFSpeechRecognizer()
+    }
+
+    static func recognizerHints(_ store: SharedStore) -> [String] {
+        let mem = store.voiceMemory
+        return PidginEnglish.recognizerHints(
+            custom: store.voiceCorrections + mem.corrections,
+            personal: store.personalWords + mem.words + mem.frequentPhrases(minCount: 1, limit: 30)
+        )
+    }
 
     var fullText: String { acc.text }
 
@@ -176,10 +194,10 @@ final class KeyboardDictation {
 
     private func begin() {
         guard !stopped else { return }
-        var rec = SFSpeechRecognizer(locale: Locale(identifier: "en-US"))
+        var rec = Self.preferredRecognizer()
         if rec == nil || rec?.isAvailable == false, let alt = SFSpeechRecognizer(locale: Locale.current), alt.isAvailable { rec = alt }
         guard let r = rec else {
-            note("Step 4 Recognizer: none for en-US or \(Locale.current.identifier)")
+            note("Step 4 Recognizer: none for en-NG, en-US or \(Locale.current.identifier)")
             fail(.failed(summary: "Speech recognition isn't available for English on this phone. Turn on Settings > General > Keyboard > Enable Dictation.", detail: details))
             return
         }
@@ -435,7 +453,7 @@ final class KeyboardDictation {
 
     /// Fallback: write the captured PCM to a WAV file and run SFSpeechURLRecognitionRequest.
     private func transcribeFile() {
-        guard let rec = recognizer ?? SFSpeechRecognizer(locale: Locale(identifier: "en-US")) else {
+        guard let rec = recognizer ?? Self.preferredRecognizer() else {
             fail(.failed(summary: "Speech recognition isn't available.", detail: details)); return
         }
         let seconds = Double(samples.count) / WebAudioCapture.sampleRate

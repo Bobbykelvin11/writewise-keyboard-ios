@@ -15,6 +15,16 @@ final class KeyboardViewController: UIInputViewController {
 
     static let toolbarHeight: CGFloat = 54
     static let promptHeight: CGFloat = 46
+    /// Compact undo / Fixed chip.
+    static let stripCompact: CGFloat = 52
+    /// Menu, previews, voice transcript, settings — above the keys, not a full-screen panel.
+    static let stripContent: CGFloat = 136
+
+    static func stripHeight(panel: KBPanel, promptFocused: Bool, undoVisible: Bool) -> CGFloat {
+        if promptFocused { return 0 }
+        if panel != .none { return stripContent }
+        return undoVisible ? stripCompact : 0
+    }
 
     override func viewDidLoad() {
         super.viewDidLoad()
@@ -67,44 +77,25 @@ final class KeyboardViewController: UIInputViewController {
         grid.apply(theme: KeyTheme(dark: false))
     }
 
-    /// Panel height is about 62% of the screen, never shorter than the normal keyboard.
-    func expandedPanelHeight() -> CGFloat {
-        let screen = view.window?.windowScene?.screen.bounds.height
-            ?? view.window?.screen.bounds.height
-            ?? UIScreen.main.bounds.height
-        let target = (screen * 0.62).rounded()
-        return min(max(target, screen * 0.60), screen * 0.65)
-    }
-
-    /// Only called when panels / prompt change, never per keystroke.
+    /// Only called when panels / prompt / the action strip change, never per keystroke.
+    /// Keys always stay visible: AI, menu, voice and undo live in a modest strip above the grid.
     func layoutForState() {
         let ui = model.ui
-        let top = Self.toolbarHeight + (ui.promptFocused ? Self.promptHeight : 0)
-        let showOverlay = ui.panel != .none && !ui.promptFocused
-        let body = showOverlay ? max(expandedPanelHeight() - top, gridHeight) : gridHeight
-        let total = top + body
+        let strip = Self.stripHeight(panel: ui.panel, promptFocused: ui.promptFocused, undoVisible: ui.undoVisible)
+        let top = Self.toolbarHeight + (ui.promptFocused ? Self.promptHeight : 0) + strip
+        let total = top + gridHeight
         if topHeight.constant != top || totalHeight.constant != total {
             topHeight.constant = top
             totalHeight.constant = total
-            UIView.animate(withDuration: 0.28, delay: 0, options: [.curveEaseInOut, .allowUserInteraction, .beginFromCurrentState]) {
+            UIView.animate(withDuration: 0.22, delay: 0, options: [.curveEaseInOut, .allowUserInteraction, .beginFromCurrentState]) {
                 self.view.superview?.layoutIfNeeded()
                 self.view.layoutIfNeeded()
             }
         }
-        guard let ov = overlayHost.view, ov.isHidden == showOverlay else { return }
-        if showOverlay {
-            ov.alpha = 0
-            ov.transform = CGAffineTransform(translationX: 0, y: 14)
-            ov.isHidden = false
-            UIView.animate(withDuration: 0.38, delay: 0, usingSpringWithDamping: 0.86, initialSpringVelocity: 0.4, options: [.allowUserInteraction]) {
-                ov.alpha = 1
-                ov.transform = .identity
-            }
-        } else {
-            UIView.animate(withDuration: 0.16, animations: { ov.alpha = 0 }) { _ in
-                ov.isHidden = true
-                ov.alpha = 1
-            }
+        // Never cover the keys with the old full-height overlay.
+        if let ov = overlayHost.view, !ov.isHidden {
+            ov.isHidden = true
+            ov.alpha = 1
         }
     }
 
