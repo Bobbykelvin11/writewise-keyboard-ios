@@ -271,14 +271,15 @@ enum AIService {
         return rules
     }
 
-    // MARK: AI Reply (the styles you picked, written as you, with the conversation so far)
+    // MARK: AI Reply (one blended message from the styles you tapped)
 
-    /// Streams one reply per selected style; `update` runs on the main queue with the latest texts + engine name.
-    /// Order: Apple on-device model (streaming) -> your API -> templates.
-    static func generateReplies(styles: [String], history: [ConvoTurn], latest: String, draft: String, instruction: String,
-                                allowNetwork: Bool, update: @escaping ([String: String], String) -> Void) async {
+    /// Streams a single reply that blends every selected style; `update` runs on the main queue with the text + engine name.
+    /// Order: Apple on-device model (streaming) -> your API -> blended offline templates.
+    static func generateReply(styles: [String], history: [ConvoTurn], latest: String, draft: String, instruction: String,
+                              allowNetwork: Bool, update: @escaping (String, String) -> Void) async {
         let s = SharedStore.shared
         let ids = ReplyCore.normalize(styles)
+        guard !ids.isEmpty else { return }
         let lastMe = history.last(where: { $0.who == "me" })?.text
         var vocab = s.personalWords
         let frequent = Personalizer.shared.read { m in
@@ -288,8 +289,8 @@ enum AIService {
                 .map(\.key)
         }
         for w in frequent where !vocab.contains(where: { $0.lowercased() == w.lowercased() }) { vocab.append(w) }
-        let prompt = ReplyCore.prompt(styles: ids, history: history, latest: latest, draft: draft, instruction: instruction,
-                                      personalVocab: vocab, lastMe: lastMe)
+        let prompt = ReplyCore.blendPrompt(styles: ids, history: history, latest: latest, draft: draft, instruction: instruction,
+                                           personalVocab: vocab, lastMe: lastMe)
         if (s.provider == .auto || s.provider == .onDevice) && onDeviceAvailable {
             #if canImport(FoundationModels)
             if #available(iOS 26.0, *) {
@@ -301,13 +302,13 @@ enum AIService {
                         last = snapshot.content
                         if last.count - shown < 8 { continue }      // coalesce tiny chunks
                         shown = last.count
-                        let parsed = ReplyCore.parse(last, styles: ids)
-                        DispatchQueue.main.async { update(parsed, "Apple on-device AI") }
+                        let text = ReplyCore.cleanBlend(last, styles: ids)
+                        if !text.isEmpty { DispatchQueue.main.async { update(text, "Apple on-device AI") } }
                     }
-                    let final = ReplyCore.parse(last, styles: ids)
+                    let final = ReplyCore.cleanBlend(last, styles: ids)
                     if !final.isEmpty {
                         DispatchQueue.main.async { update(final, "Apple on-device AI") }
-                        if final.count == ids.count { return }
+                        return
                     }
                 } catch {
                     // fall through to the next engine
@@ -317,16 +318,16 @@ enum AIService {
         }
         if s.provider != .offline && s.hasCustomEndpoint && allowNetwork {
             if let raw = try? await runCustom(system: ReplyCore.systemPrompt, user: prompt, temperature: 0.85) {
-                let p = ReplyCore.parse(raw, styles: ids)
-                if !p.isEmpty {
+                let text = ReplyCore.cleanBlend(raw, styles: ids)
+                if !text.isEmpty {
                     let engine = "Your API · " + (s.model.isEmpty ? "default" : s.model)
-                    DispatchQueue.main.async { update(p, engine) }
-                    if p.count == ids.count { return }
+                    DispatchQueue.main.async { update(text, engine) }
+                    return
                 }
             }
         }
-        let t = ReplyCore.templates(latest, styles: ids, personalVocab: vocab, lastMe: lastMe)
-        DispatchQueue.main.async { update(t, "Quick replies (no AI available)") }
+        let t = ReplyCore.blendTemplate(latest, styles: ids, personalVocab: vocab, lastMe: lastMe)
+        if !t.isEmpty { DispatchQueue.main.async { update(t, "Quick reply (no AI available)") } }
     }
 
     static func runOnDevice(system: String, user: String) async throws -> String {

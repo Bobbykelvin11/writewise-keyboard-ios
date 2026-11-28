@@ -174,4 +174,67 @@ final class ReplyCoreTests: XCTestCase {
         XCTAssertNotEqual(a, b)
         XCTAssertTrue(a.contains("puppy") || a.contains("?"))
     }
+
+    func testBlendOrderAndTemplates() {
+        XCTAssertEqual(ReplyCore.blendOrder(["engaging", "humanreply", "latereply"]),
+                       ["latereply", "humanreply", "engaging"])
+        XCTAssertEqual(ReplyCore.blendOrder(["howsday", "greetings", "friendly"]),
+                       ["greetings", "friendly", "howsday"])
+        XCTAssertEqual(ReplyCore.blendOrder(["myreply", "engaging"]), ["humanreply", "engaging"]) // remapped
+        XCTAssertEqual(ReplyCore.role(for: "greetings"), .opener)
+        XCTAssertEqual(ReplyCore.role(for: "humanreply"), .body)
+        XCTAssertEqual(ReplyCore.role(for: "keepgoing"), .closer)
+
+        let dinner = "Want to get dinner tonight?"
+        let blended = ReplyCore.blendTemplate(dinner, styles: ["humanreply", "engaging", "latereply"])
+        XCTAssertFalse(blended.isEmpty)
+        XCTAssertTrue(blended.lowercased().contains("sorry"))
+        XCTAssertTrue(blended.contains("?"))
+        // one message, not a labelled list
+        XCTAssertFalse(blended.contains("Human Reply:"))
+        XCTAssertFalse(blended.contains("Engaging:"))
+        // no duplicated sentences
+        let sents = ReplyCore.sentences(blended)
+        let norms = sents.map { ReplyCore.normalizedSentence($0) }
+        XCTAssertEqual(norms.count, Set(norms).count)
+
+        let greet = ReplyCore.blendTemplate("", styles: ["greetings", "engaging"], hour: 15)
+        XCTAssertTrue(greet.lowercased().contains("afternoon"))
+        XCTAssertTrue(greet.contains("?"))
+        XCTAssertLessThanOrEqual(greet.lowercased().components(separatedBy: "hope you're doing well").count - 1, 1)
+
+        // empty selection -> empty text (the panel shows a hint instead)
+        XCTAssertEqual(ReplyCore.blendTemplate("hi", styles: []), "")
+
+        // joinUnique drops repeats
+        XCTAssertEqual(ReplyCore.joinUnique(["Sorry I'm late. How are you?", "Sorry I'm late. What's up?"]),
+                       "Sorry I'm late. How are you? What's up?")
+    }
+
+    func testBlendPromptIsSingleReply() {
+        let p = ReplyCore.blendPrompt(styles: ["humanreply", "engaging", "latereply"], history: [],
+                                      latest: "Dinner tonight?", draft: "", instruction: "keep it short",
+                                      personalVocab: ["dude"], lastMe: "yeah I'm down")
+        XCTAssertTrue(p.contains("ONE single reply") || p.lowercased().contains("blends all"))
+        XCTAssertTrue(p.contains("Human Reply") && p.contains("Engaging") && p.contains("Sorry for the Late Reply"))
+        XCTAssertTrue(p.contains("keep it short"))
+        XCTAssertTrue(p.contains("dude") && p.contains("yeah I'm down"))
+        XCTAssertFalse(p.contains("Human Reply: <reply>"))
+        XCTAssertFalse(p.contains("Write 3 different replies"))
+        let g = ReplyCore.blendPrompt(styles: ["greetings"], history: [], latest: "", draft: "", instruction: "", hour: 20)
+        XCTAssertTrue(g.contains("evening"))
+        XCTAssertTrue(g.contains("no incoming message"))
+    }
+
+    func testCleanBlendMergesLabelledLines() {
+        XCTAssertEqual(ReplyCore.cleanBlend("  Just a normal reply.  ", styles: ["friendly"]), "Just a normal reply.")
+        let raw = """
+        Human Reply: Yeah I'm down, let's do it.
+        Engaging: What time were you thinking?
+        """
+        let merged = ReplyCore.cleanBlend(raw, styles: ["humanreply", "engaging"])
+        XCTAssertTrue(merged.contains("Yeah I'm down"))
+        XCTAssertTrue(merged.contains("What time were you thinking?"))
+        XCTAssertFalse(merged.contains("Human Reply:"))
+    }
 }

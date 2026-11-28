@@ -449,4 +449,143 @@ enum ReplyCore {
         return String(greet.dropLast()) + " Just saw this."
     }
 
+
+    // MARK: One blended reply (v1.11) — chips combine into a single message
+
+    enum BlendRole: Equatable { case opener, body, closer }
+
+    /// Greeting or apology first, then the body, then an engaging or day-check closer.
+    static func role(for id: String) -> BlendRole {
+        switch id {
+        case "greetings", "goodmorning", "latereply": return .opener
+        case "engaging", "howsday", "keepgoing": return .closer
+        default: return .body
+        }
+    }
+
+    static func blendOrder(_ ids: [String]) -> [String] {
+        let n = normalize(ids)
+        return n.filter { role(for: $0) == .opener } + n.filter { role(for: $0) == .body } + n.filter { role(for: $0) == .closer }
+    }
+
+    static func sentences(_ text: String) -> [String] {
+        let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !t.isEmpty else { return [] }
+        var out: [String] = [], cur = ""
+        for ch in t {
+            cur.append(ch)
+            if ".!?".contains(ch) {
+                let trimmed = cur.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty { out.append(trimmed) }
+                cur = ""
+            }
+        }
+        let tail = cur.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !tail.isEmpty { out.append(tail) }
+        return out
+    }
+
+    static func normalizedSentence(_ s: String) -> String {
+        s.lowercased().filter { $0.isLetter || $0.isNumber || $0.isWhitespace || $0 == "'" || $0 == "’" }
+            .split { $0.isWhitespace }.joined(separator: " ")
+    }
+
+    static func isDuplicate(_ sent: String, of existing: [String]) -> Bool {
+        let n = normalizedSentence(sent)
+        if n.isEmpty { return true }
+        for e in existing {
+            let m = normalizedSentence(e)
+            if n == m { return true }
+            if n.count >= 12, m.count >= 12, n.contains(m) || m.contains(n) { return true }
+        }
+        return false
+    }
+
+    /// Joins parts in order, dropping sentences that repeat one already used.
+    static func joinUnique(_ parts: [String]) -> String {
+        var out: [String] = []
+        for p in parts {
+            for sent in sentences(p) where !isDuplicate(sent, of: out) { out.append(sent) }
+        }
+        return out.joined(separator: " ")
+    }
+
+    /// Offline fallback for a blended reply: opener, then body, then closer, no duplicated sentences.
+    static func blendTemplate(_ message: String, styles ids: [String], personalVocab: [String] = [], lastMe: String? = nil, hour: Int? = nil) -> String {
+        let order = blendOrder(ids)
+        guard !order.isEmpty else { return "" }
+        let table = templates(message, styles: order, personalVocab: personalVocab, lastMe: lastMe, hour: hour)
+        var openers: [String] = [], bodies: [String] = [], closers: [String] = []
+        for id in order {
+            let t = (table[id] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !t.isEmpty else { continue }
+            switch role(for: id) {
+            case .opener:
+                let sents = sentences(t)
+                if let first = sents.first { openers.append(first) }
+                if sents.count > 1 { bodies.append(sents.dropFirst().joined(separator: " ")) }
+            case .body:
+                bodies.append(t)
+            case .closer:
+                let sents = sentences(t)
+                if let last = sents.last, last.contains("?") {
+                    if sents.count > 1 { bodies.append(sents.dropLast().joined(separator: " ")) }
+                    closers.append(last)
+                } else {
+                    closers.append(t)
+                }
+            }
+        }
+        return joinUnique(openers + bodies + closers)
+    }
+
+    /// Prompt for every AI engine: one message that blends all selected styles (not one reply per style).
+    static func blendPrompt(styles ids: [String], history: [ConvoTurn], latest: String, draft: String, instruction: String,
+                            personalVocab: [String] = [], lastMe: String? = nil, hour: Int? = nil) -> String {
+        let chosen = blendOrder(ids).compactMap(style)
+        guard !chosen.isEmpty else { return "" }
+        var p = ""
+        let log = transcript(history.filter { squash($0.text) != squash(latest) }, limit: 2500)
+        if !log.isEmpty { p += "Earlier in this conversation:\n\(log)\n\n" }
+        let latestTrim = latest.trimmingCharacters(in: .whitespacesAndNewlines)
+        if latestTrim.isEmpty {
+            p += "There's no incoming message. Write a standalone message I could send.\n\n"
+        } else {
+            p += "Their latest message (reply to this):\n\"\"\"\n\(String(latestTrim.suffix(2000)))\n\"\"\"\n\n"
+            p += lengthHint(latestTrim) + "\n"
+        }
+        let d = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !d.isEmpty && squash(d) != squash(latest) { p += "What I've started typing (build on it): \(String(d.suffix(400)))\n\n" }
+        let ins = instruction.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !ins.isEmpty { p += "My extra instruction for this reply: \(ins)\n\n" }
+        if chosen.contains(where: { $0.id == "humanreply" }) {
+            let words = personalVocab.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+            if !words.isEmpty { p += "Words and names I actually use (only if they fit naturally): \(words.prefix(20).joined(separator: ", "))\n" }
+            if let me = lastMe?.trimmingCharacters(in: .whitespacesAndNewlines), !me.isEmpty {
+                p += "A recent message I sent (match this voice): \(String(me.suffix(300)))\n"
+            }
+        }
+        if chosen.contains(where: { $0.id == "greetings" }) {
+            let tod = timeOfDay(hour: hour ?? currentHour())
+            p += "It's currently \(tod) on my phone. If Greetings is blended in, open with a time-aware hello (hey or hi"
+            if tod == "afternoon" { p += ", good afternoon" }
+            if tod == "evening" { p += ", good evening" }
+            p += ", hope they're doing well).\n"
+        }
+        p += "Write ONE single reply I will send that blends all of these styles at once — not one reply per style, no list, no labels:\n"
+        for s in chosen { p += "- \(s.title): \(s.guide)\n" }
+        p += "\nCombine them naturally in this order when it fits: a greeting or apology opener, then the body, then an engaging question or a check-in about their day. Do not repeat the same sentence or idea. Output only the reply text: no quotes, no preamble, no style names."
+        return p
+    }
+
+    /// If a model still emits "Style: line" blocks, merge them; otherwise return the cleaned raw reply.
+    static func cleanBlend(_ raw: String, styles ids: [String]) -> String {
+        let parsed = parse(raw, styles: ids)
+        if parsed.count >= 2 {
+            return joinUnique(blendOrder(ids).compactMap { parsed[$0] })
+        }
+        if parsed.count == 1, let v = parsed.values.first, !v.isEmpty { return v }
+        return clean(raw)
+    }
+
 }
