@@ -160,7 +160,7 @@ final class SharedStore {
 
 
     var theme: AppTheme {
-        get { AppTheme(rawValue: string("theme", AppTheme.light.rawValue)) ?? .light }
+        get { AppTheme(rawValue: string("theme", AppTheme.system.rawValue)) ?? .system }
         set { defaults.set(newValue.rawValue, forKey: "theme") }
     }
 

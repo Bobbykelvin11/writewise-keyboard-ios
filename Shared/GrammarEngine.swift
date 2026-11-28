@@ -351,6 +351,7 @@ final class GrammarEngine {
         if GrammarEngine.isSentenceStart(context) { return ["I", "The", "Thanks"] }
         let prev2 = GrammarEngine.previousWords(context, count: 2)
         if prev2.count == 2, let n = GrammarEngine.nextWords[prev2.joined(separator: " ")] { return n }
+        if let p = prev2.last, let n = Bigrams.shared.next(p) { return n }
         if let p = prev2.last, let n = GrammarEngine.nextWords[p] { return n }
         return ["the", "and", "to"]
     }
@@ -379,7 +380,51 @@ final class Lexicon {
             if !line.isEmpty && dict[line] == nil { dict[line] = i; i += 1 }
         }
         ranks = dict
+        prefixIndex = PrefixIndex(ranks: dict)
     }
 
     func rank(_ w: String) -> Int? { ranks[w] }
+
+    /// Sorted index for the live (while-typing) autocorrect; nil until the list has loaded.
+    private var prefixIndex: PrefixIndex?
+    var index: PrefixIndex? { lock.lock(); defer { lock.unlock() }; return prefixIndex }
+
+    /// Live correction for the raw letters of the word being typed (nil = show them as typed).
+    func liveFix(_ raw: String, sentenceStart: Bool) -> String? {
+        guard let idx = index else { return nil }
+        let r = ranks
+        return LiveCorrect.decode(raw, sentenceStart: sentenceStart, index: idx, rank: { r[$0] })
+    }
+}
+
+/// Next-word predictions: for ~8,700 common words, the 3 words that most often follow them
+/// (counted from 6 million lines of OpenSubtitles 2018 via OPUS; bundled as bigrams_en.txt, ~180 KB).
+final class Bigrams {
+    static let shared = Bigrams()
+    private let lock = NSLock()
+    private var loaded = false
+    private var table: [String: [String]] = [:]
+
+    func next(_ word: String) -> [String]? {
+        lock.lock()
+        defer { lock.unlock() }
+        if !loaded {
+            loaded = true
+            if let url = Bundle.main.url(forResource: "bigrams_en", withExtension: "txt"),
+               let text = try? String(contentsOf: url, encoding: .utf8) {
+                var t: [String: [String]] = [:]
+                t.reserveCapacity(9_000)
+                text.enumerateLines { line, _ in
+                    let parts = line.split(separator: "\t", maxSplits: 1)
+                    if parts.count == 2 { t[String(parts[0])] = parts[1].split(separator: " ").map(String.init) }
+                }
+                table = t
+            }
+        }
+        guard let n = table[word.lowercased().replacingOccurrences(of: "’", with: "'")], !n.isEmpty else { return nil }
+        return n.map { (w: String) -> String in
+            if w == "i" || w.hasPrefix("i'") { return "I" + w.dropFirst() }
+            return w
+        }
+    }
 }
