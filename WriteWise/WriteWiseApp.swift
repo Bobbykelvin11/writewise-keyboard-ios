@@ -270,7 +270,7 @@ struct SettingsView: View {
                     Toggle("Bold keys", isOn: $m.boldKeys)
                     Toggle("Uppercase key labels", isOn: $m.uppercaseLabels)
                     Toggle("Emoji suggestions (love → ❤️)", isOn: $m.emojiPredictions)
-                    Text("Light theme and Large keys are the default. If these don't reach the keyboard (free Apple ID sideloads can't share settings), hold the W badge on the keyboard to change them there.")
+                    Text("The theme follows your iPhone (light or dark) unless you pick one; Large keys are the default. If these don't reach the keyboard (free Apple ID sideloads can't share settings), hold the W badge on the keyboard to change them there.")
                         .font(.footnote).foregroundColor(.secondary)
                 }
                 Section {
