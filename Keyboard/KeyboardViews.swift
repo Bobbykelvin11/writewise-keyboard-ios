@@ -4,8 +4,8 @@ struct Palette {
     let dark: Bool
     // light-first: iOS-style #D1D3D9 tray, white cards, very soft shadows
     var background: Color { dark ? Color(red: 0.13, green: 0.13, blue: 0.14) : Color(red: 0.820, green: 0.827, blue: 0.851) }
-    var text: Color { dark ? .white : Color(white: 0.08) }
-    var subtle: Color { dark ? Color(white: 0.62) : Color(white: 0.42) }
+    var text: Color { dark ? .white : .black }
+    var subtle: Color { dark ? Color(white: 0.66) : Color(white: 0.36) }
     var card: Color { dark ? Color(white: 0.27) : Color.white }
     var cardShadow: Color { .black.opacity(dark ? 0.35 : 0.08) }
     var highlight: Color { dark ? Color(white: 0.34) : Color.white }
@@ -121,7 +121,7 @@ struct ToolbarView: View {
                     let isFix = ui.correctionIndex == idx
                     if idx > 0 { Rectangle().fill(pal.subtle.opacity(0.25)).frame(width: 0.5, height: 20) }
                     Button { model.choosePrediction(w) } label: {
-                        Text(w).font(.system(size: 16, weight: isFix ? .semibold : (idx == 1 ? .medium : .regular)))
+                        Text(w).font(.system(size: 16, weight: isFix ? .semibold : .medium))
                             .foregroundColor(isFix ? Brand.accent : pal.text).lineLimit(1)
                             .padding(.horizontal, 8)
                             .frame(maxWidth: .infinity, minHeight: 32)
@@ -158,7 +158,7 @@ struct ToolIcon: View {
     var body: some View {
         Button(action: action) {
             Image(systemName: system)
-                .font(.system(size: 15, weight: .semibold))
+                .font(.system(size: 16, weight: .semibold))
                 .foregroundColor(active ? .white : Brand.accent)
                 .frame(width: 30, height: 30)
                 .background(Circle().fill(active ? Brand.accent : Color.clear))

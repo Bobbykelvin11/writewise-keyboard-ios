@@ -86,6 +86,7 @@ final class SharedStore {
     var liveChecks: Bool { get { bool("liveChecks", true) } set { defaults.set(newValue, forKey: "liveChecks") } }
     var toneSuggestions: Bool { get { bool("toneSuggestions", true) } set { defaults.set(newValue, forKey: "toneSuggestions") } }
     var polishDictation: Bool { get { bool("polishDictation", true) } set { defaults.set(newValue, forKey: "polishDictation") } }
+    var boldKeys: Bool { get { bool("boldKeys", true) } set { defaults.set(newValue, forKey: "boldKeys") } }
     var showTone: Bool { get { bool("showTone", true) } set { defaults.set(newValue, forKey: "showTone") } }
 
     var theme: AppTheme {

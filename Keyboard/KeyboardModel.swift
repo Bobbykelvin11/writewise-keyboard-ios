@@ -85,6 +85,9 @@ final class KeyboardModel: KeyGridDelegate {
     // cached settings (read once per appearance, not per keystroke)
     private var sHaptics = true, sSound = false, sAutocorrect = true, sAutoCap = true, sDoubleSpace = true, sLive = true, sTone = true
     private var sTheme: AppTheme = .light
+    private var sBold = true
+    /// Correction computed off the main thread for the word being typed (nil fix = leave it).
+    private var cachedCorrection: (word: String, fix: String?)?
 
     private var proxy: UITextDocumentProxy? { controller?.textDocumentProxy }
 
@@ -99,6 +102,8 @@ final class KeyboardModel: KeyGridDelegate {
         sLive = store.liveChecks
         sTone = store.showTone
         sTheme = store.theme
+        sBold = store.boldKeys
+        grid?.boldKeys = sBold
         haptic.prepare()
         bgQueue.async { Lexicon.shared.ensureLoaded() }
         if let c = controller { store.recordKeyboardStatus(fullAccess: c.hasFullAccess) }
@@ -138,7 +143,7 @@ final class KeyboardModel: KeyGridDelegate {
 
     func gridFeedback() {
         if sHaptics {
-            haptic.impactOccurred()
+            haptic.impactOccurred(intensity: 0.65)
             haptic.prepare()
         }
         if sSound { UIDevice.current.playInputClick() }
@@ -229,8 +234,17 @@ final class KeyboardModel: KeyGridDelegate {
     }
 
     private func applyAutocorrectBeforeBoundary(_ p: UITextDocumentProxy) {
-        guard autocorrectAllowed(p), let before = p.documentContextBeforeInput,
-              let c = KeyboardModel.pendingCorrection(engine: mainEngine, before: before, rejected: rejectedCorrections) else {
+        guard autocorrectAllowed(p), let before = p.documentContextBeforeInput else { lastAutocorrect = nil; return }
+        let word = GrammarEngine.trailingWord(before)
+        let c: (word: String, fix: String)?
+        if let cached = cachedCorrection, cached.word == word {
+            // already worked out in the background: no spell-check work on the main thread
+            c = cached.fix.map { (word, $0) }
+        } else {
+            c = KeyboardModel.pendingCorrection(engine: mainEngine, before: before, rejected: rejectedCorrections)
+        }
+        cachedCorrection = nil
+        guard let c = c, !rejectedCorrections.contains(c.word.lowercased()) else {
             lastAutocorrect = nil
             return
         }
@@ -369,7 +383,9 @@ final class KeyboardModel: KeyGridDelegate {
             guard g.isCurrent(token) else { return }
             var preds = engine.predictions(context: before)
             var corrIndex: Int?
-            if correct, let c = KeyboardModel.pendingCorrection(engine: engine, before: before, rejected: rejected) {
+            let partialWord = GrammarEngine.trailingWord(before)
+            let found = correct ? KeyboardModel.pendingCorrection(engine: engine, before: before, rejected: rejected) : nil
+            if let c = found {
                 let others = preds.filter { $0 != c.fix && !$0.hasPrefix("“") }
                 preds = ["“\(c.word)”", c.fix] + Array(others.prefix(1))
                 corrIndex = 1
@@ -386,6 +402,7 @@ final class KeyboardModel: KeyGridDelegate {
                 }
                 if self.ui.predictions != preds { self.ui.predictions = preds }
                 if self.ui.correctionIndex != corrIndex { self.ui.correctionIndex = corrIndex }
+                self.cachedCorrection = (correct && !partialWord.isEmpty) ? (partialWord, found?.fix) : nil
                 if self.ui.tone != tone { self.ui.tone = tone }
             }
         }

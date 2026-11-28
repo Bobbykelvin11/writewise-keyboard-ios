@@ -31,7 +31,7 @@ struct KeyTheme {
     var special: UIColor { dark ? UIColor(white: 0.27, alpha: 1) : UIColor(red: 0.671, green: 0.690, blue: 0.729, alpha: 1) }
     var pressed: UIColor { dark ? UIColor(white: 0.56, alpha: 1) : UIColor(red: 0.671, green: 0.690, blue: 0.729, alpha: 1) }
     var specialPressed: UIColor { dark ? UIColor(white: 0.42, alpha: 1) : .white }
-    var text: UIColor { dark ? .white : UIColor(white: 0.05, alpha: 1) }
+    var text: UIColor { dark ? .white : .black }
     var accent: UIColor { UIColor(red: 0.42, green: 0.36, blue: 0.91, alpha: 1) }
 }
 
@@ -84,6 +84,11 @@ final class KeyGridView: UIView, UIInputViewAudioFeedback {
     private var returnTitle = "return"
     private var returnAccent = false
     private var theme = KeyTheme(dark: false)
+    /// Bolder labels/symbols (Settings > Bold keys, on by default).
+    var boldKeys = true { didSet { if oldValue != boldKeys { updateLabels() } } }
+    private var letterWeight: UIFont.Weight { boldKeys ? .medium : .regular }
+    private var specialWeight: UIFont.Weight { boldKeys ? .medium : .regular }
+    private var symbolWeight: UIImage.SymbolWeight { boldKeys ? .semibold : .regular }
 
     private var keys: [KeyCapView] = []
     private var hitRects: [CGRect] = []
@@ -286,6 +291,7 @@ final class KeyGridView: UIView, UIInputViewAudioFeedback {
     }
 
     func updateLabels() {
+        bubbleLabel.font = .systemFont(ofSize: 34, weight: letterWeight)
         for k in keys {
             let special = k.isSpecial
             k.backgroundColor = special ? theme.special : theme.key
@@ -297,28 +303,28 @@ final class KeyGridView: UIView, UIInputViewAudioFeedback {
             switch k.kind {
             case .char(let s):
                 k.label.text = display(s)
-                k.label.font = .systemFont(ofSize: 23, weight: .regular)
+                k.label.font = .systemFont(ofSize: boldKeys ? 24 : 23, weight: letterWeight)
                 k.alpha = trackpadOn ? 0.15 : 1
             case .shift:
                 let name = shift == .off ? "shift" : (shift == .on ? "shift.fill" : "capslock.fill")
-                k.icon.image = UIImage(systemName: name, withConfiguration: UIImage.SymbolConfiguration(pointSize: 18, weight: .regular))
+                k.icon.image = UIImage(systemName: name, withConfiguration: UIImage.SymbolConfiguration(pointSize: 18, weight: symbolWeight))
                 if shift != .off { k.backgroundColor = theme.key }
             case .delete:
-                k.icon.image = UIImage(systemName: "delete.left", withConfiguration: UIImage.SymbolConfiguration(pointSize: 18, weight: .regular))
+                k.icon.image = UIImage(systemName: "delete.left", withConfiguration: UIImage.SymbolConfiguration(pointSize: 18, weight: symbolWeight))
             case .page:
                 k.label.text = page == .letters ? "123" : "ABC"
-                k.label.font = .systemFont(ofSize: 16)
+                k.label.font = .systemFont(ofSize: 16, weight: specialWeight)
             case .symbols:
                 k.label.text = page == .numbers ? "#+=" : "123"
-                k.label.font = .systemFont(ofSize: 16)
+                k.label.font = .systemFont(ofSize: 16, weight: specialWeight)
             case .globe:
-                k.icon.image = UIImage(systemName: "globe", withConfiguration: UIImage.SymbolConfiguration(pointSize: 18, weight: .regular))
+                k.icon.image = UIImage(systemName: "globe", withConfiguration: UIImage.SymbolConfiguration(pointSize: 18, weight: symbolWeight))
             case .space:
                 k.label.text = trackpadOn ? "" : "space"
-                k.label.font = .systemFont(ofSize: 16)
+                k.label.font = .systemFont(ofSize: 16, weight: specialWeight)
             case .ret:
                 k.label.text = returnTitle
-                k.label.font = .systemFont(ofSize: 16, weight: returnAccent ? .semibold : .regular)
+                k.label.font = .systemFont(ofSize: 16, weight: returnAccent ? .semibold : specialWeight)
                 if returnAccent {
                     k.backgroundColor = theme.accent
                     k.label.textColor = .white
@@ -355,6 +361,8 @@ final class KeyGridView: UIView, UIInputViewAudioFeedback {
         bubble.frame = CGRect(x: x, y: f.maxY - h, width: w, height: h)
         bubbleLabel.frame = CGRect(x: 0, y: 2, width: w, height: top)
         bubbleLabel.text = text
+        // explicit shadow path: no offscreen shadow pass, so the balloon never drops a frame
+        bubble.layer.shadowPath = UIBezierPath(roundedRect: bubble.bounds, cornerRadius: 9).cgPath
         bubble.isHidden = false
         bringSubviewToFront(bubble)
     }
@@ -372,11 +380,12 @@ final class KeyGridView: UIView, UIInputViewAudioFeedback {
         if x + w > bounds.width { x = bounds.width - w }
         x = max(0, x)
         accentStrip.frame = CGRect(x: x, y: k.frame.minY - h - 6, width: w, height: h)
+        accentStrip.layer.shadowPath = UIBezierPath(roundedRect: accentStrip.bounds, cornerRadius: 9).cgPath
         for (i, o) in accentOptions.enumerated() {
             let l = UILabel(frame: CGRect(x: 4 + CGFloat(i) * cellW, y: 4, width: cellW, height: h - 8))
             l.text = o
             l.textAlignment = .center
-            l.font = .systemFont(ofSize: 24)
+            l.font = .systemFont(ofSize: 24, weight: letterWeight)
             l.textColor = theme.text
             l.layer.cornerRadius = 6
             l.clipsToBounds = true
