@@ -1,5 +1,7 @@
 import SwiftUI
 import UIKit
+import Speech
+import AVFoundation
 
 final class AppRouter: ObservableObject {
     @Published var tab = 0
@@ -19,10 +21,27 @@ struct WriteWiseApp: App {
                     if url.host == "dictate" || url.path.contains("dictate") {
                         router.tab = 3
                         router.autoDictate = true
+                    } else if url.host == "permissions" {
+                        router.tab = 0
+                        Permissions.request()
                     } else if url.host == "ai" {
                         router.tab = 2
                     }
                 }
+        }
+    }
+}
+
+enum Permissions {
+    static var granted: Bool {
+        SFSpeechRecognizer.authorizationStatus() == .authorized && AVAudioSession.sharedInstance().recordPermission == .granted
+    }
+    /// The keyboard can't show permission prompts, so the app asks once for both.
+    static func request(_ done: ((Bool) -> Void)? = nil) {
+        SFSpeechRecognizer.requestAuthorization { s in
+            AVAudioSession.sharedInstance().requestRecordPermission { mic in
+                DispatchQueue.main.async { done?(s == .authorized && mic) }
+            }
         }
     }
 }
@@ -38,6 +57,11 @@ struct RootView: View {
             DictationView().tabItem { Label("Dictate", systemImage: "mic.fill") }.tag(3)
             SettingsView().tabItem { Label("Settings", systemImage: "gearshape") }.tag(4)
         }
+        .onAppear {
+            if SFSpeechRecognizer.authorizationStatus() == .notDetermined || AVAudioSession.sharedInstance().recordPermission == .undetermined {
+                Permissions.request()
+            }
+        }
     }
 }
 
@@ -45,6 +69,7 @@ struct RootView: View {
 
 struct SetupView: View {
     @State private var tryText = ""
+    @State private var permsOK = Permissions.granted
 
     var body: some View {
         NavigationStack {
@@ -67,7 +92,16 @@ struct SetupView: View {
                     StepRow(n: 1, text: "Open Settings > General > Keyboard > Keyboards.")
                     StepRow(n: 2, text: "Tap Add New Keyboard… and choose WriteWise.")
                     StepRow(n: 3, text: "Tap WriteWise and turn on Allow Full Access (needed for haptics, AI with your key, clipboard and voice).")
-                    StepRow(n: 4, text: "In any app, hold the 🌐 globe key and pick WriteWise.")
+                    StepRow(n: 4, text: "Allow microphone & speech below, so voice typing works inside the keyboard.")
+                    StepRow(n: 5, text: "In any app, hold the 🌐 globe key and pick WriteWise.")
+                    Button {
+                        Permissions.request { ok in
+                            permsOK = ok
+                            if !ok, let url = URL(string: UIApplication.openSettingsURLString) { UIApplication.shared.open(url) }
+                        }
+                    } label: {
+                        Label(permsOK ? "Microphone & speech allowed" : "Allow microphone & speech", systemImage: permsOK ? "checkmark.circle.fill" : "mic.badge.plus")
+                    }
                     Button {
                         if let url = URL(string: UIApplication.openSettingsURLString) { UIApplication.shared.open(url) }
                     } label: {
@@ -84,15 +118,17 @@ struct SetupView: View {
                     Label("Tap a suggestion card above the keys to fix it in place. The W badge shows how many issues there are.", systemImage: "checkmark.seal")
                     Label("The wand opens Rewrite: Improve, Shorten, Formal, Casual, Friendly, Confident, Fix all.", systemImage: "wand.and.stars")
                     Label("The sparkles open AI Write: reply, compose from a prompt, lengthen, summarize, translate and more.", systemImage: "sparkles")
-                    Label("The mic dictates. It opens WriteWise, you talk, then swipe back and the text is inserted.", systemImage: "mic.fill")
-                    Label("Long-press space to add the last word to your dictionary.", systemImage: "book")
+                    Label("The mic does voice typing right on top of the keys — talk, then tap Done.", systemImage: "mic.fill")
+                    Label("Hold or slide on the space bar to move the cursor. Swipe left on delete to erase whole words.", systemImage: "hand.draw")
+                    Label("Hold a letter like e, a or o for accents.", systemImage: "character")
                 }
                 Section("Status") {
                     LabeledContent("Shared settings (App Group)", value: SharedStore.shared.isShared ? "On" : "Off")
                     LabeledContent("Apple on-device AI", value: AIService.onDeviceStatus)
                     LabeledContent("AI engine now", value: AIService.engineSummary(allowNetwork: true))
+                    LabeledContent("Microphone & speech", value: permsOK ? "Allowed" : "Not yet")
                     if !SharedStore.shared.isShared {
-                        Text("Without the App Group, the keyboard keeps its own settings and dictation comes back through the clipboard (tap Paste dictation on the keyboard).")
+                        Text("Without the App Group, the keyboard keeps its own settings (voice typing still works inside the keyboard).")
                             .font(.footnote).foregroundColor(.secondary)
                     }
                 }
@@ -125,7 +161,8 @@ final class SettingsModel: ObservableObject {
     @Published var sound: Bool { didSet { s.sound = sound } }
     @Published var liveChecks: Bool { didSet { s.liveChecks = liveChecks } }
     @Published var toneSuggestions: Bool { didSet { s.toneSuggestions = toneSuggestions } }
-    @Published var inKeyboardMic: Bool { didSet { s.inKeyboardMic = inKeyboardMic } }
+    @Published var polishDictation: Bool { didSet { s.polishDictation = polishDictation } }
+    @Published var showTone: Bool { didSet { s.showTone = showTone } }
     @Published var provider: AIProvider { didSet { s.provider = provider } }
     @Published var baseURL: String { didSet { s.baseURL = baseURL } }
     @Published var apiKey: String { didSet { s.apiKey = apiKey } }
@@ -141,7 +178,8 @@ final class SettingsModel: ObservableObject {
         sound = s.sound
         liveChecks = s.liveChecks
         toneSuggestions = s.toneSuggestions
-        inKeyboardMic = s.inKeyboardMic && !s.micCrashed
+        polishDictation = s.polishDictation
+        showTone = s.showTone
         provider = s.provider
         baseURL = s.baseURL
         apiKey = s.apiKey
@@ -180,8 +218,9 @@ struct SettingsView: View {
                     Toggle("Tone & rewrite suggestions", isOn: $m.toneSuggestions)
                     Toggle("Haptic feedback", isOn: $m.haptics)
                     Toggle("Key click sound", isOn: $m.sound)
-                    Toggle("Try mic inside the keyboard first", isOn: $m.inKeyboardMic)
-                    Text("Haptics, sound, clipboard and your AI key work only with Allow Full Access on. If the in-keyboard mic is blocked, WriteWise opens this app to dictate instead.")
+                    Toggle("Tone detector (“Sounds: friendly”)", isOn: $m.showTone)
+                    Toggle("Polish voice typing (remove ums, fix grammar)", isOn: $m.polishDictation)
+                    Text("Voice typing, haptics, clipboard and your AI key need Allow Full Access. Key click sound follows iOS Settings > Sounds & Haptics > Keyboard Feedback.")
                         .font(.footnote).foregroundColor(.secondary)
                 }
 

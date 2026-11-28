@@ -18,6 +18,9 @@ struct CheckerView: View {
                     TextEditor(text: $text)
                         .frame(minHeight: 140)
                         .onChange(of: text) { _ in recheck() }
+                    if let t = ToneDetector.detect(text) {
+                        Text("\(t.emoji) Sounds: \(t.label)").font(.subheadline)
+                    }
                     HStack {
                         scoreBadge
                         Spacer()
