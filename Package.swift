@@ -6,7 +6,7 @@ let package = Package(
     name: "DictationCore",
     platforms: [.macOS(.v13)],
     targets: [
-        .target(name: "DictationCore", path: "Shared", sources: ["DictationAccumulator.swift", "DictationPolish.swift"]),
+        .target(name: "DictationCore", path: "Shared", sources: ["DictationAccumulator.swift", "DictationPolish.swift", "SpellCore.swift", "ReplyCore.swift"]),
         .testTarget(name: "DictationCoreTests", dependencies: ["DictationCore"], path: "Tests/DictationCoreTests"),
     ]
 )
