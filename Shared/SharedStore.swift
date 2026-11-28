@@ -267,4 +267,9 @@ final class SharedStore {
         get { let v = defaults.double(forKey: "awaitingDictationAt"); return v > 0 ? Date(timeIntervalSince1970: v) : nil }
         set { defaults.set(newValue?.timeIntervalSince1970 ?? 0, forKey: "awaitingDictationAt") }
     }
+    /// Clipboard snapshot taken before opening the Dictate tab, so we only insert if it changed.
+    var awaitingDictationClip: String? {
+        get { defaults.string(forKey: "awaitingDictationClip") }
+        set { defaults.set(newValue, forKey: "awaitingDictationClip") }
+    }
 }

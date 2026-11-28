@@ -1,7 +1,7 @@
 import UIKit
 import SwiftUI
 
-enum KBPanel: Equatable { case none, issues, assistant, dictation, reply, settings }
+enum KBPanel: Equatable { case none, issues, assistant, dictation, reply, settings, menu, summary }
 enum PromptTarget: Equatable { case ai, reply, ask }
 /// Extra chip row under the AI tools (Tone Changer tones, Translate languages).
 enum ToolPicker: Equatable { case none, tone, translate }
@@ -81,6 +81,16 @@ final class UIState: ObservableObject {
     @Published var replyToolBusy = false
     @Published var replySynonymWord = ""
     @Published var replySynonymResults: [String] = []
+    /// Styles tapped green in the Reply panel (session only). Settings On/Off only controls which chips appear.
+    @Published var replyBlendIDs: [String] = []
+    /// The single blended reply shown in the panel.
+    @Published var replyText = ""
+    // v1.11 sparkle: summarize / improve
+    @Published var summaryText = ""
+    @Published var summaryEngine = ""
+    @Published var summaryBusy = false
+    @Published var summaryError: String?
+    @Published var summaryCanImprove = false
 }
 
 /// What the suggestion bar is showing besides normal predictions.
@@ -1597,7 +1607,32 @@ final class KeyboardModel: KeyGridDelegate, EmojiPanelDelegate {
         if ui.panel == .dictation { cancelDictation() }
         if ui.emojiOpen { emojiClose() }
         setPanel(.reply)
-        generateReplies()
+        prepareReplyPanel()
+    }
+
+    /// Load the copied message and visible chips, with nothing selected and no reply yet.
+    func prepareReplyPanel() {
+        replyDebounce?.cancel()
+        replyGen.next()
+        let src = replySourceText()
+        ui.replySource = src.text
+        ui.replyFrom = src.from
+        ui.replyStyles = store.replyStyleIDs
+        ui.replyBlendIDs = []
+        ui.replyText = ""
+        ui.replyBusy = false
+        ui.replyEngine = ""
+        ui.selectedReplyID = nil
+        ui.replyError = ui.replyStyles.isEmpty
+            ? "Turn on at least one AI Reply style in Settings, or hold the W logo and use the AI Reply style toggles."
+            : nil
+        ui.convoCount = store.conversation.count
+        ui.replyPicker = .none
+        ui.replySynonymResults = []
+        ui.replyToolError = nil
+        ui.replyToolBusy = false
+        ui.replyActiveTool = nil
+        ui.replies = []
     }
 
     private func fieldText() -> String {
@@ -1617,26 +1652,66 @@ final class KeyboardModel: KeyGridDelegate, EmojiPanelDelegate {
         return ("", "")
     }
 
+    private var replyDebounce: DispatchWorkItem?
+    private let replyDebounceSec: Double = 0.35
+
+    /// Tap a visible chip: turn it green (selected for the blend) or off, then debounce one regeneration.
+    func toggleBlendStyle(_ id: String) {
+        gridFeedback()
+        guard ui.replyStyles.contains(id) else { return }
+        if let i = ui.replyBlendIDs.firstIndex(of: id) {
+            ui.replyBlendIDs.remove(at: i)
+        } else {
+            ui.replyBlendIDs = ReplyCore.normalize(ui.replyBlendIDs + [id])
+        }
+        scheduleGenerateReply()
+    }
+
+    /// Wait briefly so tapping several chips makes one request, and cancel any in-flight reply.
+    func scheduleGenerateReply() {
+        replyDebounce?.cancel()
+        replyGen.next()
+        if ui.replyBlendIDs.isEmpty {
+            ui.replyText = ""
+            ui.replyBusy = false
+            ui.replyEngine = ""
+            ui.replyError = nil
+            return
+        }
+        let work = DispatchWorkItem { [weak self] in self?.generateReplies() }
+        replyDebounce = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + replyDebounceSec, execute: work)
+    }
+
+    /// Build one reply that blends every green chip. The Regenerate button calls this immediately.
     func generateReplies() {
+        replyDebounce?.cancel()
         let src = replySourceText()
         ui.replySource = src.text
         ui.replyFrom = src.from
         ui.replyStyles = store.replyStyleIDs
+        ui.replyBlendIDs = ui.replyBlendIDs.filter { ui.replyStyles.contains($0) }
         if ui.replyStyles.isEmpty {
-            ui.replies = []
+            ui.replyText = ""
             ui.replyBusy = false
-            ui.replyError = "Turn on at least one AI Reply style in Settings, or hold the W badge and use the AI Reply style toggles."
+            ui.replyError = "Turn on at least one AI Reply style in Settings, or hold the W logo and use the AI Reply style toggles."
             return
         }
-        if src.text.isEmpty && !ReplyCore.canOpenWithoutMessage(ui.replyStyles) {
-            ui.replies = []
+        if ui.replyBlendIDs.isEmpty {
+            ui.replyText = ""
+            ui.replyBusy = false
+            ui.replyEngine = ""
+            ui.replyError = nil
+            return
+        }
+        if src.text.isEmpty && !ReplyCore.canOpenWithoutMessage(ui.replyBlendIDs) {
+            ui.replyText = ""
             ui.replyBusy = false
             ui.replyError = controller?.hasFullAccess == true
-                ? "Copy the message you want to answer (long-press it > Copy), then tap Reply. Good Morning, How's Your Day, My Day Update and Greetings also work with no message."
+                ? "Copy the message you want to answer (long-press it > Copy), then tap a style. Good Morning, How's Your Day, My Day Update and Greetings also work with no message."
                 : "Turn on Allow Full Access so WriteWise can read the message you copy, or type the message here. Good Morning, How's Your Day, My Day Update and Greetings also work with no message."
             return
         }
-        // look-back: everything copied is remembered as "them", so the next reply knows the story
         let draft: String
         if src.text.isEmpty {
             draft = ""
@@ -1652,33 +1727,25 @@ final class KeyboardModel: KeyGridDelegate, EmojiPanelDelegate {
         ui.replyBusy = true
         ui.replyEngine = ""
         replyToolGen.next()
-        ui.selectedReplyID = nil
         ui.replyPicker = .none
         ui.replySynonymResults = []
         ui.replyToolError = nil
         ui.replyToolBusy = false
         ui.replyActiveTool = nil
-        ui.replies = ui.replyStyles.compactMap { ReplyCore.style($0) }.map { ReplyCard(id: $0.id, title: $0.title, icon: $0.icon, text: "") }
         let g = replyGen.next()
         let gen = replyGen
         let state = ui
         let allow = controller?.hasFullAccess ?? false
-        let styles = ui.replyStyles
+        let styles = ui.replyBlendIDs
         let instruction = ui.replyInstruction
         let message = String(src.text.suffix(2000))
         Task {
-            await AIService.generateReplies(styles: styles, history: history, latest: message, draft: draft,
-                                            instruction: instruction, allowNetwork: allow) { texts, engine in
+            await AIService.generateReply(styles: styles, history: history, latest: message, draft: draft,
+                                          instruction: instruction, allowNetwork: allow) { text, engine in
                 guard gen.isCurrent(g) else { return }
-                state.replies = state.replies.map { card in
-                    var c = card
-                    if let t = texts[c.id], !t.isEmpty { c.text = t }
-                    return c
-                }
+                state.replyText = text
                 state.replyEngine = engine
-                    if state.selectedReplyID == nil || !state.replies.contains(where: { $0.id == state.selectedReplyID && !$0.text.isEmpty }) {
-                        state.selectedReplyID = state.replies.first(where: { !$0.text.isEmpty })?.id
-                    }
+                state.selectedReplyID = "reply"
             }
             DispatchQueue.main.async { if gen.isCurrent(g) { state.replyBusy = false } }
         }
@@ -1696,7 +1763,7 @@ final class KeyboardModel: KeyGridDelegate, EmojiPanelDelegate {
 
     func toggleReplyStyle(_ id: String) {
         setReplyStyle(id, on: !store.replyStyleIDs.contains(id))
-        if ui.panel == .reply { generateReplies() }
+        ui.replyBlendIDs = ui.replyBlendIDs.filter { ui.replyStyles.contains($0) }
     }
 
     func clearConversation() {
@@ -1709,7 +1776,7 @@ final class KeyboardModel: KeyGridDelegate, EmojiPanelDelegate {
 
     func clearReplyInstruction() {
         ui.replyInstruction = ""
-        generateReplies()
+        if !ui.replyBlendIDs.isEmpty { generateReplies() }
     }
 
     func selectReply(_ id: String) {
@@ -1721,10 +1788,28 @@ final class KeyboardModel: KeyGridDelegate, EmojiPanelDelegate {
     }
 
     func insertReply(_ card: ReplyCard) {
+        insertReplyText(card.text)
+    }
+
+    func insertCurrentReply() { insertReplyText(ui.replyText) }
+
+    func copyCurrentReply() {
         gridFeedback()
-        guard !card.text.isEmpty else { return }
-        insertSmart(card.text)
-        store.remember("me", card.text)
+        let t = ui.replyText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !t.isEmpty else { return }
+        guard controller?.hasFullAccess == true else {
+            ui.replyToolError = "Turn on Allow Full Access to copy."
+            return
+        }
+        UIPasteboard.general.string = t
+        showToast("Copied")
+    }
+
+    private func insertReplyText(_ text: String) {
+        gridFeedback()
+        guard !text.isEmpty else { return }
+        insertSmart(text)
+        store.remember("me", text)
         ui.convoCount = store.conversation.count
         setPanel(.none)
     }
@@ -1734,9 +1819,10 @@ final class KeyboardModel: KeyGridDelegate, EmojiPanelDelegate {
     private let replyToolGen = Generation()
 
     private func currentReplyTarget(for tool: AITool) -> ReplyToolTarget? {
-        ReplyToolApply.target(tool: tool, selectedID: ui.selectedReplyID,
-                              drafts: ui.replies.map { (id: $0.id, text: $0.text) },
-                              incoming: ui.replySource)
+        let draft = ui.replyText.trimmingCharacters(in: .whitespacesAndNewlines)
+        return ReplyToolApply.target(tool: tool, selectedID: "reply",
+                                     drafts: draft.isEmpty ? [] : [("reply", ui.replyText)],
+                                     incoming: ui.replySource)
     }
 
     func useReplyTool(_ t: AITool) {
@@ -1890,21 +1976,8 @@ final class KeyboardModel: KeyGridDelegate, EmojiPanelDelegate {
     private func applyReplyToolResult(_ text: String, target: ReplyToolTarget?, tool: AITool, engine: String? = nil) {
         guard !text.isEmpty else { return }
         if let engine { ui.replyEngine = engine }
-        switch target {
-        case .draft(let id, _):
-            if let i = ui.replies.firstIndex(where: { $0.id == id }) {
-                ui.replies[i].text = text
-                ui.selectedReplyID = id
-            }
-        case .incoming, .none:
-            let id = "tool-\(tool.rawValue)"
-            if let i = ui.replies.firstIndex(where: { $0.id == id }) {
-                ui.replies[i].text = text
-            } else {
-                ui.replies.insert(ReplyCard(id: id, title: tool.title, icon: tool.icon, text: text), at: 0)
-            }
-            ui.selectedReplyID = id
-        }
+        ui.replyText = text
+        ui.selectedReplyID = "reply"
     }
 
     // MARK: Typing latency (measured in the key grid, shown in the app's diagnostics)
@@ -1996,8 +2069,120 @@ final class KeyboardModel: KeyGridDelegate, EmojiPanelDelegate {
 
     func checkPendingDictation() {
         if let t = store.takePendingDictation() {
+            store.awaitingDictationAt = nil
+            store.awaitingDictationClip = nil
             insertSmart(t)
             showToast("Inserted text from WriteWise")
+            return
         }
+        // Free Apple ID sideloads often can't share App Group settings; the Dictate tab also copies the text.
+        guard let at = store.awaitingDictationAt, Date().timeIntervalSince(at) < 900 else { return }
+        store.awaitingDictationAt = nil
+        let before = store.awaitingDictationClip
+        store.awaitingDictationClip = nil
+        guard controller?.hasFullAccess == true,
+              let t = UIPasteboard.general.string?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !t.isEmpty, t != before else { return }
+        insertSmart(t)
+        showToast("Inserted text from WriteWise")
+    }
+
+    /// New top-bar mic: open the app's Dictate tab (iOS won't give a third-party keyboard the system mic).
+    func micHandoff() {
+        gridFeedback()
+        if ui.panel == .dictation { finishDictation(); return }
+        store.awaitingDictationAt = Date()
+        store.awaitingDictationClip = UIPasteboard.general.string
+        showToast("Opening WriteWise to dictate — come back and it will be inserted")
+        openApp("dictate")
+    }
+
+    func toggleAIMenu() {
+        gridFeedback()
+        if ui.panel == .menu { setPanel(.none); return }
+        if ui.panel == .dictation { cancelDictation() }
+        setPanel(.menu)
+    }
+
+    func chooseMenuTool(_ t: AITool) {
+        if t == .reply { openReply(); return }
+        ui.tab = .ai
+        ui.errorText = nil
+        setPanel(.assistant)
+        useTool(t)
+    }
+
+    /// Sparkle button: summarize the copied / selected / field text; offer Improve my draft when there's a draft.
+    func openSummary() {
+        gridFeedback()
+        if ui.panel == .summary { setPanel(.none); return }
+        if ui.panel == .dictation { cancelDictation() }
+        let draft = fieldText()
+        ui.summaryCanImprove = !draft.isEmpty
+        ui.summaryText = ""
+        ui.summaryEngine = ""
+        ui.summaryError = nil
+        setPanel(.summary)
+        let sel = (proxy?.selectedText ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        var source = sel
+        var label = "selected text"
+        if source.isEmpty, controller?.hasFullAccess == true, UIPasteboard.general.hasStrings,
+           let c = UIPasteboard.general.string?.trimmingCharacters(in: .whitespacesAndNewlines), !c.isEmpty {
+            source = c
+            label = "copied message"
+        }
+        if source.isEmpty { source = draft; label = "draft" }
+        guard !source.isEmpty else {
+            ui.summaryError = ui.summaryCanImprove
+                ? "Copy a message or select text to summarize, or tap Improve my draft."
+                : "Copy a message, select text, or type a draft first."
+            return
+        }
+        runSummary(.summarize, text: source, note: label)
+    }
+
+    func improveDraft() {
+        gridFeedback()
+        let d = fieldText()
+        guard !d.isEmpty else { ui.summaryError = "Type a draft first."; return }
+        runSummary(.improve, text: d, note: "draft")
+    }
+
+    private func runSummary(_ action: WriteAction, text: String, note: String) {
+        ui.summaryBusy = true
+        ui.summaryError = nil
+        let state = ui
+        let allow = controller?.hasFullAccess ?? false
+        Task {
+            do {
+                let out = try await AIService.run(action, text: text, allowNetwork: allow)
+                await MainActor.run {
+                    state.summaryText = out.text
+                    state.summaryEngine = out.engine + (note.isEmpty ? "" : " · from the \(note)")
+                    state.summaryBusy = false
+                }
+            } catch {
+                let msg = error.localizedDescription
+                await MainActor.run { state.summaryError = msg; state.summaryBusy = false }
+            }
+        }
+    }
+
+    func insertSummary() {
+        gridFeedback()
+        guard !ui.summaryText.isEmpty else { return }
+        insertSmart(ui.summaryText)
+        setPanel(.none)
+    }
+
+    func copySummary() {
+        gridFeedback()
+        guard !ui.summaryText.isEmpty else { return }
+        guard controller?.hasFullAccess == true else {
+            ui.summaryError = "Turn on Allow Full Access to copy."
+            return
+        }
+        UIPasteboard.general.string = ui.summaryText
+        showToast("Copied")
     }
 }
