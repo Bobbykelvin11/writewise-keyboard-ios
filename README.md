@@ -19,6 +19,10 @@ tone rewrites, AI writing and voice dictation. Independent project, not affiliat
 - Voice typing never loses words: pauses, recognizer restarts and errors only start a new segment (`Shared/DictationAccumulator.swift`, unit-tested with `swift test`); the text stays until Done.
 - iOS key metrics (44 pt keys, 6 pt / 11 pt gaps, 5 pt corners), letters commit on touch-up with the balloon following your finger, bold labels.
 
+- Zero-lag typing: letters are typed on touch-down (sliding to another key swaps the letter), no text-proxy reads or spell-checking on the key path (cached context; autocorrect is computed in the background and applied within 150 ms or skipped), per-key timing via os_signpost.
+- AI Reply button: three reply options (Friendly / Short / Professional) for the message you copied, streamed from Apple's on-device model, then your API, then quick templates.
+- Voice typing polish only fixes punctuation/capitals and drops um/uh — it never changes your words (`Shared/DictationPolish.swift`, unit-tested); duplicate words across recognition segments are removed.
+
 ## Tests
 `swift test` runs the dictation accumulator tests (also run in CI before the IPA build).
 

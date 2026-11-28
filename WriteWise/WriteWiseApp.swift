@@ -141,6 +141,9 @@ struct SetupView: View {
                     LabeledContent("Apple on-device AI", value: AIService.onDeviceStatus)
                     LabeledContent("AI engine now", value: AIService.engineSummary(allowNetwork: true))
                     LabeledContent("Microphone & speech", value: permsOK ? "Allowed" : "Not yet")
+                    LabeledContent("Keyboard per-key work", value: SharedStore.shared.keyLatency.isEmpty
+                                   ? (SharedStore.shared.isShared ? "Type with WriteWise first" : "Needs App Group")
+                                   : SharedStore.shared.keyLatency)
                     if !SharedStore.shared.isShared {
                         Text("Without the App Group, the keyboard keeps its own settings (voice typing still works inside the keyboard).")
                             .font(.footnote).foregroundColor(.secondary)
@@ -263,7 +266,7 @@ struct SettingsView: View {
                     Toggle("Haptic feedback", isOn: $m.haptics)
                     Toggle("Key click sound", isOn: $m.sound)
                     Toggle("Tone detector (“Sounds: friendly”)", isOn: $m.showTone)
-                    Toggle("Polish voice typing (remove ums, fix grammar)", isOn: $m.polishDictation)
+                    Toggle("Polish voice typing (punctuation & capitals only, never changes your words)", isOn: $m.polishDictation)
                     Text("Voice typing, haptics, clipboard and your AI key need Allow Full Access. Key click sound follows iOS Settings > Sounds & Haptics > Keyboard Feedback.")
                         .font(.footnote).foregroundColor(.secondary)
                 }

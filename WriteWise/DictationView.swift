@@ -77,8 +77,10 @@ final class Dictator: ObservableObject {
         guard let rec = recognizer, isRecording else { return }
         let req = SFSpeechAudioBufferRecognitionRequest()
         req.shouldReportPartialResults = true
-        if rec.supportsOnDeviceRecognition { req.requiresOnDeviceRecognition = true }
+        if rec.supportsOnDeviceRecognition && rec.locale.identifier.hasPrefix("en") { req.requiresOnDeviceRecognition = true }
         req.addsPunctuation = true
+        req.taskHint = .dictation
+        req.contextualStrings = Array(SharedStore.shared.personalWords.prefix(100))
         request = req
         task = rec.recognitionTask(with: req) { [weak self] result, error in
             DispatchQueue.main.async {
@@ -226,9 +228,9 @@ struct DictationView: View {
         if useAI && (AIService.onDeviceAvailable || SharedStore.shared.hasCustomEndpoint) {
             polishing = true
             Task {
-                let out = try? await AIService.run(.fixGrammar, text: raw, allowNetwork: true)
+                let out = await AIService.polishDictation(raw, allowNetwork: true)   // words never change
                 await MainActor.run {
-                    d.transcript = out?.text ?? RewriteEngine.polishDictation(raw)
+                    d.transcript = out
                     polishing = false
                     if thenSend { send() }
                 }

@@ -97,12 +97,17 @@ final class KeyboardViewController: UIInputViewController {
         super.viewWillDisappear(animated)
         if model.ui.panel == .dictation { model.cancelDictation() }
         model.releaseAudio()
+        model.saveLatencyStats()
     }
 
     override func textDidChange(_ textInput: UITextInput?) {
         super.textDidChange(textInput)
-        model.refreshEnvironment()
-        model.scheduleCheck()
+        model.hostTextChanged()          // ignores the echo of our own keystrokes
+    }
+
+    override func selectionDidChange(_ textInput: UITextInput?) {
+        super.selectionDidChange(textInput)
+        model.hostTextChanged()
     }
 
     override func traitCollectionDidChange(_ previousTraitCollection: UITraitCollection?) {
