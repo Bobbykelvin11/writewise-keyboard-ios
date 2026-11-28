@@ -1622,17 +1622,25 @@ final class KeyboardModel: KeyGridDelegate, EmojiPanelDelegate {
         ui.replySource = src.text
         ui.replyFrom = src.from
         ui.replyStyles = store.replyStyleIDs
-        guard !src.text.isEmpty else {
+        if ui.replyStyles.isEmpty {
+            ui.replies = []
+            ui.replyBusy = false
+            ui.replyError = "Turn on at least one AI Reply style in Settings, or hold the W badge and use the AI Reply style toggles."
+            return
+        }
+        if src.text.isEmpty && !ReplyCore.canOpenWithoutMessage(ui.replyStyles) {
             ui.replies = []
             ui.replyBusy = false
             ui.replyError = controller?.hasFullAccess == true
-                ? "Copy the message you want to answer (long-press it > Copy), then tap Reply."
-                : "Turn on Allow Full Access so WriteWise can read the message you copy, or type the message here."
+                ? "Copy the message you want to answer (long-press it > Copy), then tap Reply. Good Morning and How's Your Day also work with no message."
+                : "Turn on Allow Full Access so WriteWise can read the message you copy, or type the message here. Good Morning and How's Your Day also work with no message."
             return
         }
         // look-back: everything copied is remembered as "them", so the next reply knows the story
         let draft: String
-        if src.from == "copied message" {
+        if src.text.isEmpty {
+            draft = ""
+        } else if src.from == "copied message" {
             store.remember("them", src.text)
             draft = fieldText()
         } else {
@@ -1676,11 +1684,19 @@ final class KeyboardModel: KeyGridDelegate, EmojiPanelDelegate {
         }
     }
 
-    func toggleReplyStyle(_ id: String) {
-        gridFeedback()
-        store.replyStyleIDs = ReplyCore.toggle(id, in: store.replyStyleIDs)
+    func setReplyStyles(_ ids: [String]) {
+        store.replyStyleIDs = ids
         ui.replyStyles = store.replyStyleIDs
-        generateReplies()
+    }
+
+    func setReplyStyle(_ id: String, on: Bool) {
+        gridFeedback()
+        setReplyStyles(ReplyCore.set(id, on: on, in: store.replyStyleIDs))
+    }
+
+    func toggleReplyStyle(_ id: String) {
+        setReplyStyle(id, on: !store.replyStyleIDs.contains(id))
+        if ui.panel == .reply { generateReplies() }
     }
 
     func clearConversation() {

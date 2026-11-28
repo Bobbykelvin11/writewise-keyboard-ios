@@ -338,7 +338,7 @@ struct ReplyPanel: View {
                     Image(systemName: "xmark.circle.fill").font(.system(size: 20)).foregroundColor(pal.subtle)
                 }.buttonStyle(PressScale())
             }
-            // style chips (pick up to 4) + instruction + memory
+            // style chips (on styles only, row scrolls; turn styles on/off in Settings or hold the W badge)
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 5) {
                     Button(action: model.editReplyInstruction) {
@@ -355,16 +355,16 @@ struct ReplyPanel: View {
                                 .padding(6).background(Circle().fill(pal.card))
                         }.buttonStyle(PressScale())
                     }
-                    ForEach(ReplyCore.styles, id: \.id) { s in
-                        let on = ui.replyStyles.contains(s.id)
-                        Button { model.toggleReplyStyle(s.id) } label: {
+                    ForEach(ReplyCore.styles.filter { ui.replyStyles.contains($0.id) }, id: \.id) { s in
+                        let selected = ui.selectedReplyID == s.id
+                        Button { model.selectReply(s.id) } label: {
                             HStack(spacing: 3) {
                                 Image(systemName: s.icon).font(.system(size: 10, weight: .bold))
                                 Text(s.title).font(.system(size: 12, weight: .semibold))
                             }
                             .padding(.horizontal, 9).padding(.vertical, 5)
-                            .background(Capsule().fill(on ? Brand.accent : pal.card))
-                            .foregroundColor(on ? .white : pal.text)
+                            .background(Capsule().fill(selected ? Brand.accent : pal.card))
+                            .foregroundColor(selected ? .white : pal.text)
                         }.buttonStyle(PressScale())
                     }
                     if ui.convoCount > 0 {
@@ -536,6 +536,12 @@ struct KeyboardSettingsPanel: View {
                         screen = 3
                     }
                     .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(pal.card))
+                    navRow("AI Reply styles", ui.replyStyles.isEmpty
+                           ? "All off — turn a style on to show it in the Reply panel"
+                           : "On: " + ui.replyStyles.compactMap { ReplyCore.style($0)?.title }.joined(separator: ", ")) {
+                        screen = 4
+                    }
+                    .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(pal.card))
                     ForEach(Array(Pref.groups.enumerated()), id: \.offset) { _, group in
                         VStack(spacing: 0) {
                             ForEach(group, id: \.self) { r in prefRow(r) }
@@ -549,7 +555,7 @@ struct KeyboardSettingsPanel: View {
         .overlay(subScreen)
     }
 
-    @State private var screen = 0      // 0 = main list, 1 = Smart Formatting, 2 = Sound & Haptic Feedback, 3 = Feature Order
+    @State private var screen = 0      // 0 = main, 1 = Smart Formatting, 2 = Sound & Haptic, 3 = Feature Order, 4 = AI Reply styles
     @State private var draftOrder: [AITool] = []
 
     @ViewBuilder var subScreen: some View {
@@ -573,6 +579,40 @@ struct KeyboardSettingsPanel: View {
                 .padding(.horizontal, 8).padding(.top, 8)
                 FeatureOrderList(order: $draftOrder)
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+            .background(pal.background)
+        } else if screen == 4 {
+            VStack(spacing: 8) {
+                HStack {
+                    Button { screen = 0 } label: {
+                        HStack(spacing: 3) {
+                            Image(systemName: "chevron.left").font(.system(size: 15, weight: .semibold))
+                            Text("AI Reply styles").font(.system(size: 15, weight: .bold))
+                        }.foregroundColor(pal.text)
+                    }.buttonStyle(PressScale())
+                    Spacer()
+                }
+                ScrollView(showsIndicators: false) {
+                    VStack(spacing: 0) {
+                        ForEach(ReplyCore.styles, id: \.id) { st in
+                            Toggle(isOn: Binding(get: { ui.replyStyles.contains(st.id) },
+                                                 set: { model.setReplyStyle(st.id, on: $0) })) {
+                                Label(st.title, systemImage: st.icon)
+                                    .font(.system(size: 14, weight: .semibold))
+                                    .foregroundColor(pal.text)
+                            }
+                            .tint(Brand.accent)
+                            .padding(.horizontal, 10).padding(.vertical, 6)
+                        }
+                    }
+                    .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(pal.card))
+                    Text("Styles that are on appear as chips in the AI Reply panel. Styles that are off stay listed here.")
+                        .font(.system(size: 11)).foregroundColor(pal.subtle)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.top, 6)
+                }
+            }
+            .padding(8)
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
             .background(pal.background)
         } else if screen != 0 {
@@ -898,7 +938,8 @@ struct AssistantPanel: View {
                 }.buttonStyle(PressScale())
             }
             ScrollView(showsIndicators: false) {
-                TextPrefsForm(prefs: Binding(get: { ui.textPrefs }, set: { model.setTextPrefs($0) }), showType: true, text: pal.text, card: pal.card)
+                TextPrefsForm(prefs: Binding(get: { ui.textPrefs }, set: { model.setTextPrefs($0) }), showType: true, text: pal.text, card: pal.card,
+                              replyStyles: Binding(get: { ui.replyStyles }, set: { model.setReplyStyles($0) }))
             }
         }
         .padding(10)
