@@ -305,7 +305,7 @@ struct SettingsView: View {
                 } header: {
                     Text("AI Reply styles (pick up to 4)")
                 } footer: {
-                    Text("Replies are written as you, match the length and energy of the message, and remember the conversation (kept only on this iPhone; clear it from the reply panel). You can also tap the styles right in the keyboard.")
+                    Text("Replies are written as you, match the length and energy of the message, and remember the conversation (kept only on this iPhone; clear it from the reply panel). You can also tap the styles right in the keyboard. The keyboard's AI Reply panel also shows Tone Changer, Continue Text, Check Grammar, Ask AI, Translate, Paraphrase and Find Synonyms (in your Feature Order) so you can change a reply before inserting it.")
                 }
                 Section {
                     NavigationLink { FeatureOrderScreen() } label: {
