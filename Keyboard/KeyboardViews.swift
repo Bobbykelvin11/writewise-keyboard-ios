@@ -2,11 +2,11 @@ import SwiftUI
 
 struct Palette {
     let dark: Bool
-    // light-first: iOS-style #D1D3D9 tray, white cards, very soft shadows
-    var background: Color { dark ? Color(red: 0.13, green: 0.13, blue: 0.14) : Color(red: 0.820, green: 0.827, blue: 0.851) }
-    var text: Color { dark ? .white : .black }
-    var subtle: Color { dark ? Color(white: 0.66) : Color(white: 0.36) }
-    var card: Color { dark ? Color(white: 0.27) : Color.white }
+    // matches KeyTheme: soft light-grey tray, white cards, green accent; graphite in dark mode
+    var background: Color { dark ? Color(red: 0.106, green: 0.110, blue: 0.118) : Color(red: 0.925, green: 0.933, blue: 0.945) }
+    var text: Color { dark ? .white : Color(red: 0.07, green: 0.08, blue: 0.09) }
+    var subtle: Color { dark ? Color(white: 0.66) : Color(white: 0.40) }
+    var card: Color { dark ? Color(red: 0.267, green: 0.271, blue: 0.282) : Color.white }
     var cardShadow: Color { .black.opacity(dark ? 0.35 : 0.08) }
     var highlight: Color { dark ? Color(white: 0.34) : Color.white }
 }
@@ -108,31 +108,36 @@ struct ToolbarView: View {
                 .transition(.opacity)
         } else if ui.panel == .dictation {
             Text("Voice typing").font(.system(size: 14, weight: .semibold)).foregroundColor(pal.subtle)
-        } else if !ui.issues.isEmpty && ui.panel == .none {
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 6) {
-                    ForEach(ui.issues.prefix(8)) { issue in
-                        IssueCard(issue: issue, pal: pal) { model.apply(issue) }
-                            .transition(.asymmetric(insertion: .move(edge: .trailing).combined(with: .opacity),
-                                                    removal: .scale(scale: 0.8).combined(with: .opacity)))
-                    }
-                }
-                .padding(.vertical, 2)
+        } else if let f = ui.flashWord {
+            // the word just corrected while typing, flashed green
+            HStack(spacing: 5) {
+                Image(systemName: "checkmark.circle.fill").font(.system(size: 14, weight: .bold))
+                Text(f).font(.system(size: 16, weight: .semibold)).lineLimit(1)
             }
+            .foregroundColor(.white)
+            .padding(.horizontal, 12).frame(height: 30)
+            .background(Capsule().fill(Brand.accent))
+            .transition(.scale(scale: 0.85).combined(with: .opacity))
         } else {
             HStack(spacing: 0) {
-                ForEach(Array(ui.predictions.enumerated()), id: \.offset) { idx, w in
+                if let issue = ui.issues.first, ui.panel == .none, ui.correctionIndex == nil {
+                    IssueCard(issue: issue, pal: pal) { model.apply(issue) }
+                        .padding(.trailing, 4)
+                        .transition(.asymmetric(insertion: .move(edge: .leading).combined(with: .opacity),
+                                                removal: .scale(scale: 0.8).combined(with: .opacity)))
+                }
+                let preds = (ui.issues.isEmpty || ui.panel != .none || ui.correctionIndex != nil) ? ui.predictions : Array(ui.predictions.prefix(2))
+                ForEach(Array(preds.enumerated()), id: \.offset) { idx, w in
                     let isFix = ui.correctionIndex == idx
                     if idx > 0 { Rectangle().fill(pal.subtle.opacity(0.25)).frame(width: 0.5, height: 20) }
                     Button { model.choosePrediction(w) } label: {
-                        Text(w).font(.system(size: 16, weight: isFix ? .semibold : .medium))
+                        Text(w).font(.system(size: 16, weight: isFix ? .semibold : .regular))
                             .foregroundColor(isFix ? Brand.accent : pal.text).lineLimit(1)
-                            .padding(.horizontal, 8)
+                            .padding(.horizontal, 6)
                             .frame(maxWidth: .infinity, minHeight: 32)
                             .background(
                                 RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                    .fill(isFix ? pal.highlight : Color.clear)
-                                    .shadow(color: isFix ? pal.cardShadow : .clear, radius: 1, y: 0.5)
+                                    .fill(isFix ? Brand.accentSoft : Color.clear)
                                     .padding(.horizontal, 3)
                             )
                             .contentShape(Rectangle())
@@ -140,6 +145,7 @@ struct ToolbarView: View {
                     .buttonStyle(PressScale())
                 }
             }
+            .animation(.spring(response: 0.3, dampingFraction: 0.85), value: ui.issues.first?.id)
         }
     }
 }
@@ -186,12 +192,12 @@ struct IssueCard: View {
         Button(action: action) {
             VStack(spacing: 2) {
                 HStack(spacing: 4) {
-                    Text(show(issue.original)).strikethrough(color: issue.kind.color).foregroundColor(pal.subtle).lineLimit(1)
+                    Text(show(issue.original)).strikethrough(color: pal.subtle).foregroundColor(pal.subtle).lineLimit(1)
                     Image(systemName: "arrow.right").font(.system(size: 9, weight: .bold)).foregroundColor(pal.subtle)
                     Text(show(issue.replacement)).fontWeight(.semibold).foregroundColor(pal.text).lineLimit(1)
                 }
                 .font(.system(size: 14))
-                Capsule().fill(issue.kind.color).frame(height: 3)
+                Capsule().fill(Brand.accent).frame(height: 2.5)
             }
             .padding(.horizontal, 9).padding(.top, 4).padding(.bottom, 2)
             .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(pal.card).shadow(color: pal.cardShadow, radius: 0.5, y: 0.5))

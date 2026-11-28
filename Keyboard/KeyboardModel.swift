@@ -44,6 +44,8 @@ final class UIState: ObservableObject {
     @Published var convoCount = 0
     @Published var promptTarget: PromptTarget = .ai
     @Published var emojiOpen = false
+    /// Word just corrected while typing (flashes green in the suggestion bar).
+    @Published var flashWord: String?
     // in-keyboard settings (a free Apple ID can't share settings with the app)
     @Published var keySize: KeySize = .large
     @Published var upperLabels = true
@@ -111,7 +113,7 @@ final class KeyboardModel: KeyGridDelegate, EmojiPanelDelegate {
     private var toastWork: DispatchWorkItem?
     // cached settings (read once per appearance, not per keystroke)
     private var sHaptics = true, sSound = false, sAutocorrect = true, sAutoCap = true, sDoubleSpace = true, sLive = true, sTone = true
-    private var sTheme: AppTheme = .light
+    private var sTheme: AppTheme = .system
     private var sBold = true
     private var sUpper = true
     private var sEmojiPred = true
@@ -220,6 +222,7 @@ final class KeyboardModel: KeyGridDelegate, EmojiPanelDelegate {
         lastAutocorrect = nil
         cachedCorrection = nil
         ins(e)
+        resetLiveWord()
         if shift == .on { setShift(.off) }
         scheduleCheck()
     }
@@ -270,6 +273,7 @@ final class KeyboardModel: KeyGridDelegate, EmojiPanelDelegate {
 
     func syncContext() {
         ctx = String((proxy?.documentContextBeforeInput ?? "").suffix(800))
+        resetLiveWord()
     }
 
     /// Called from textDidChange/selectionDidChange. Ignores the echo of our own keystrokes.
@@ -292,6 +296,93 @@ final class KeyboardModel: KeyGridDelegate, EmojiPanelDelegate {
         for _ in 0..<n { proxy?.deleteBackward() }
         ctx.removeLast(min(n, ctx.count))
         lastOwnEdit = CACurrentMediaTime()
+    }
+
+    // MARK: Live autocorrect (fixes the word WHILE you type it)
+
+    /// Letters you actually typed for the current word, and what the document shows for it.
+    /// After every key the raw letters are re-decoded off the main thread, so an early guess
+    /// is repaired by later letters and real words / prefixes are never broken.
+    private var rawWord = ""
+    private var shownWord = ""
+    private var liveOff = false                          // you undid a live fix in this word
+    private var liveUndo: (raw: String, shown: String)?
+    private let liveQueue = DispatchQueue(label: "writewise.live", qos: .userInteractive)
+    private let liveGen = Generation()
+    private var flashWork: DispatchWorkItem?
+
+    private func resetLiveWord() {
+        rawWord = GrammarEngine.trailingWord(ctx)
+        shownWord = rawWord
+        liveOff = false
+        liveUndo = nil
+        _ = liveGen.next()                               // cancels any decode in flight
+    }
+
+    /// Called after a letter was inserted (already in ctx).
+    private func liveTyped(_ s: String) {
+        let before = String(ctx.dropLast(s.count))
+        if shownWord.isEmpty ? !GrammarEngine.trailingWord(before).isEmpty : !before.hasSuffix(shownWord) {
+            rawWord = GrammarEngine.trailingWord(before)
+            shownWord = rawWord
+            liveOff = false
+        }
+        rawWord += s
+        shownWord += s
+        liveUndo = nil
+        scheduleLive()
+    }
+
+    private func scheduleLive() {
+        guard sAutocorrect, fieldAutocorrectOK, !liveOff, !ui.promptFocused, !rawWord.isEmpty else { return }
+        let raw = rawWord, shown = shownWord
+        let start = sAutoCap && !fieldAutocapOff && GrammarEngine.isSentenceStart(String(ctx.dropLast(shown.count)))
+        let rejected = rejectedCorrections
+        let g = liveGen
+        let token = g.next()
+        liveQueue.async { [weak self] in
+            guard g.isCurrent(token), !rejected.contains(raw.lowercased()) else { return }
+            let fix = Lexicon.shared.liveFix(raw, sentenceStart: start) ?? raw
+            guard fix != shown, g.isCurrent(token) else { return }
+            DispatchQueue.main.async {
+                guard let self = self, g.isCurrent(token), self.rawWord == raw, self.shownWord == shown,
+                      self.ctx.hasSuffix(shown) else { return }
+                self.del(shown.count)
+                self.ins(fix)
+                self.shownWord = fix
+                if fix == raw { self.liveUndo = nil } else { self.liveUndo = (raw: raw, shown: fix) }
+                self.cachedCorrection = nil
+                if fix.lowercased() != raw.lowercased() && fix.lowercased() != shown.lowercased() { self.flashCorrection(fix) }
+                self.updateAutoShift()
+                self.precomputeCorrection()
+            }
+        }
+    }
+
+    /// One backspace right after a live fix puts back what you typed and stops fixing that word.
+    private func undoLiveFix() -> Bool {
+        guard let u = liveUndo, ctx.hasSuffix(u.shown) else { return false }
+        del(u.shown.count)
+        ins(u.raw)
+        rejectedCorrections.insert(u.raw.lowercased())
+        rawWord = u.raw
+        shownWord = u.raw
+        liveOff = true
+        liveUndo = nil
+        cachedCorrection = nil
+        _ = liveGen.next()
+        return true
+    }
+
+    /// The corrected word flashes green in the suggestion bar.
+    private func flashCorrection(_ w: String) {
+        withAnimation(.easeOut(duration: 0.15)) { ui.flashWord = w }
+        flashWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            withAnimation(.easeIn(duration: 0.25)) { self?.ui.flashWord = nil }
+        }
+        flashWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.9, execute: work)
     }
 
     // MARK: Grid delegate (hot path: only text insertion + shift state)
@@ -317,7 +408,14 @@ final class KeyboardModel: KeyGridDelegate, EmojiPanelDelegate {
             // like iOS: 123/#+= go back to letters after space or sentence punctuation
             if s == " " || s == "'" || s == "!" || s == "?" || s == "\"" || ((s == "." || s == ",") && !prevIsDigit) { setPage(.letters) }
         }
-        if isBoundary { updateAutoShift() } else { precomputeCorrection() }
+        if isBoundary {
+            updateAutoShift()
+            rawWord = ""; shownWord = ""; liveOff = false; liveUndo = nil
+            _ = liveGen.next()
+        } else {
+            if s.count == 1, let c = s.first, c.isLetter { liveTyped(s) } else { resetLiveWord() }
+            precomputeCorrection()
+        }
         if let w = lateWord { autocorrectLate(word: w, boundary: s) }
         scheduleCheck()
     }
@@ -330,6 +428,8 @@ final class KeyboardModel: KeyGridDelegate, EmojiPanelDelegate {
         }
         del(1)
         ins(s)
+        resetLiveWord()
+        if let c = s.first, s.count == 1, c.isASCII, c.isLetter { scheduleLive() }
         precomputeCorrection()
         scheduleCheck()
     }
@@ -363,7 +463,7 @@ final class KeyboardModel: KeyGridDelegate, EmojiPanelDelegate {
     }
 
     /// Correction for the word right before the cursor, applying all the "never touch" rules.
-    static func pendingCorrection(engine: GrammarEngine, before: String, rejected: Set<String>) -> (word: String, fix: String)? {
+    static func pendingCorrection(engine: GrammarEngine, before: String, rejected: Set<String>, capStart: Bool = false) -> (word: String, fix: String)? {
         let word = GrammarEngine.trailingWord(before)
         guard !word.isEmpty, !rejected.contains(word.lowercased()) else { return nil }
         let token = GrammarEngine.trailingToken(before)
@@ -372,7 +472,14 @@ final class KeyboardModel: KeyGridDelegate, EmojiPanelDelegate {
             if token.contains(where: { "@/#.:_\\".contains($0) || $0.isNumber }) { return nil }
         }
         let start = GrammarEngine.isSentenceStart(String(before.dropLast(word.count)))
-        guard let fix = engine.autocorrection(for: word, sentenceStart: start), fix != word else { return nil }
+        guard let fix = engine.autocorrection(for: word, sentenceStart: start), fix != word else {
+            // first word of a sentence typed in lowercase -> capital (only real words, never names/handles)
+            if capStart, start, let f = word.first, f.isLowercase, word.allSatisfy({ $0.isLetter || $0 == "'" }),
+               Lexicon.shared.rank(word.lowercased()) != nil {
+                return (word, word.prefix(1).uppercased() + word.dropFirst())
+            }
+            return nil
+        }
         return (word, fix)
     }
 
@@ -406,8 +513,9 @@ final class KeyboardModel: KeyGridDelegate, EmojiPanelDelegate {
         guard !word.isEmpty else { return }
         let rejected = rejectedCorrections
         let engine = fixEngine
+        let cap = sAutoCap && !fieldAutocapOff
         fixQueue.async { [weak self] in
-            let c = KeyboardModel.pendingCorrection(engine: engine, before: before, rejected: rejected)
+            let c = KeyboardModel.pendingCorrection(engine: engine, before: before, rejected: rejected, capStart: cap)
             let fix: String? = (c?.word == word) ? c?.fix : nil
             DispatchQueue.main.async {
                 guard let self = self, GrammarEngine.trailingWord(self.ctx) == word else { return }
@@ -433,8 +541,9 @@ final class KeyboardModel: KeyGridDelegate, EmojiPanelDelegate {
         let before = String(ctx.dropLast(boundary.count))
         let rejected = rejectedCorrections
         let engine = fixEngine
+        let cap = sAutoCap && !fieldAutocapOff
         fixQueue.async { [weak self] in
-            guard let c = KeyboardModel.pendingCorrection(engine: engine, before: before, rejected: rejected), c.word == word else { return }
+            guard let c = KeyboardModel.pendingCorrection(engine: engine, before: before, rejected: rejected, capStart: cap), c.word == word else { return }
             DispatchQueue.main.async {
                 guard let self = self, CACurrentMediaTime() - started <= 0.6, self.ctx.hasPrefix(expected) else { return }
                 let tail = String(self.ctx.dropFirst(expected.count))
@@ -452,6 +561,7 @@ final class KeyboardModel: KeyGridDelegate, EmojiPanelDelegate {
             return
         }
         guard proxy != nil else { return }
+        if undoLiveFix() { scheduleCheck(); return }
         if let ac = lastAutocorrect, let last = ctx.last,
            last == " " || last == "\n" || ".,!?;:".contains(last), ctx.dropLast().hasSuffix(ac.corrected) {
             del(ac.corrected.count + 1)
@@ -463,6 +573,7 @@ final class KeyboardModel: KeyGridDelegate, EmojiPanelDelegate {
         }
         lastAutocorrect = nil
         del(1)
+        resetLiveWord()
         updateAutoShift()
         precomputeCorrection()
         scheduleCheck()
@@ -488,6 +599,7 @@ final class KeyboardModel: KeyGridDelegate, EmojiPanelDelegate {
             while let l = chars.last, l.isLetter || l.isNumber || l == "'" || l == "’" { chars.removeLast(); count += 1 }
         }
         del(max(1, count))
+        resetLiveWord()
         updateAutoShift()
         scheduleCheck()
     }

@@ -27,14 +27,17 @@ protocol KeyGridDelegate: AnyObject {
 
 struct KeyTheme {
     let dark: Bool
-    // light-first: #D1D3D9 tray, white keys, #ABB0BA function keys (like the iOS keyboard)
-    var background: UIColor { dark ? UIColor(red: 0.13, green: 0.13, blue: 0.14, alpha: 1) : UIColor(red: 0.820, green: 0.827, blue: 0.851, alpha: 1) }
-    var key: UIColor { dark ? UIColor(white: 0.42, alpha: 1) : .white }
-    var special: UIColor { dark ? UIColor(white: 0.27, alpha: 1) : UIColor(red: 0.671, green: 0.690, blue: 0.729, alpha: 1) }
-    var pressed: UIColor { dark ? UIColor(white: 0.56, alpha: 1) : UIColor(red: 0.671, green: 0.690, blue: 0.729, alpha: 1) }
-    var specialPressed: UIColor { dark ? UIColor(white: 0.42, alpha: 1) : .white }
-    var text: UIColor { dark ? .white : .black }
-    var accent: UIColor { UIColor(red: 0.42, green: 0.36, blue: 0.91, alpha: 1) }
+    // WriteWise look: soft light-grey tray (#ECEEF1), clean white rounded keys with a hairline
+    // border + soft shadow, grey function keys, green accent #15C47E. Dark: graphite tray.
+    var background: UIColor { dark ? UIColor(red: 0.106, green: 0.110, blue: 0.118, alpha: 1) : UIColor(red: 0.925, green: 0.933, blue: 0.945, alpha: 1) }
+    var key: UIColor { dark ? UIColor(red: 0.267, green: 0.271, blue: 0.282, alpha: 1) : .white }
+    var special: UIColor { dark ? UIColor(red: 0.180, green: 0.184, blue: 0.196, alpha: 1) : UIColor(red: 0.827, green: 0.843, blue: 0.867, alpha: 1) }
+    var pressed: UIColor { dark ? UIColor(red: 0.36, green: 0.365, blue: 0.38, alpha: 1) : UIColor(red: 0.886, green: 0.898, blue: 0.914, alpha: 1) }
+    var specialPressed: UIColor { dark ? UIColor(red: 0.267, green: 0.271, blue: 0.282, alpha: 1) : .white }
+    var border: UIColor { dark ? UIColor(white: 1, alpha: 0.06) : UIColor(white: 0, alpha: 0.07) }
+    var shadowOpacity: Float { dark ? 0.45 : 0.16 }
+    var text: UIColor { dark ? .white : UIColor(red: 0.07, green: 0.08, blue: 0.09, alpha: 1) }
+    var accent: UIColor { UIColor(red: 0.082, green: 0.769, blue: 0.494, alpha: 1) }   // #15C47E
 }
 
 /// A single key cap: lightweight UIView, no Auto Layout, not interactive (the grid handles touches).
@@ -51,12 +54,13 @@ final class KeyCapView: UIView {
         self.kind = kind
         super.init(frame: .zero)
         isUserInteractionEnabled = false
-        layer.cornerRadius = 5
+        layer.cornerRadius = KeyCapView.radius
         layer.cornerCurve = .continuous
+        layer.borderWidth = 0.5
         layer.shadowColor = UIColor.black.cgColor
-        layer.shadowOpacity = 0.30
+        layer.shadowOpacity = 0.16
         layer.shadowOffset = CGSize(width: 0, height: 1)
-        layer.shadowRadius = 0
+        layer.shadowRadius = 0.6
         label.textAlignment = .center
         label.adjustsFontSizeToFitWidth = true
         label.minimumScaleFactor = 0.6
@@ -65,13 +69,15 @@ final class KeyCapView: UIView {
         addSubview(icon)
     }
 
+    static let radius: CGFloat = 7
+
     required init?(coder: NSCoder) { fatalError() }
 
     override func layoutSubviews() {
         super.layoutSubviews()
         label.frame = bounds.insetBy(dx: 2, dy: 0)
         icon.frame = bounds
-        layer.shadowPath = UIBezierPath(roundedRect: bounds, cornerRadius: 5).cgPath
+        layer.shadowPath = UIBezierPath(roundedRect: bounds, cornerRadius: KeyCapView.radius).cgPath
     }
 }
 
@@ -194,6 +200,8 @@ final class KeyGridView: UIView, UIInputViewAudioFeedback {
         self.theme = theme
         backgroundColor = theme.background
         bubble.backgroundColor = theme.key
+        bubble.layer.borderWidth = 0.5
+        bubble.layer.borderColor = theme.border.cgColor
         bubbleLabel.textColor = theme.text
         accentStrip.backgroundColor = theme.key
         updateLabels()
@@ -288,7 +296,10 @@ final class KeyGridView: UIView, UIInputViewAudioFeedback {
             }
             for (i, slot) in slots.enumerated() {
                 let key = keys[idx]
-                key.frame = slot.insetBy(dx: 3, dy: rowH >= 58 ? 5 : 5.5)
+                // bounds + center (not frame) so a key mid press-animation still lays out correctly
+                let r = slot.insetBy(dx: W < 360 ? 2.5 : 3, dy: rowH >= 58 ? 5 : 5.5)
+                key.bounds = CGRect(origin: .zero, size: r.size)
+                key.center = CGPoint(x: r.midX, y: r.midY)
                 // Hit areas cover the gaps: extend to midpoints between neighbours and to edges.
                 let left = i == 0 ? 0 : (slots[i - 1].maxX + slot.minX) / 2
                 let right = i == slots.count - 1 ? W : (slot.maxX + slots[i + 1].minX) / 2
@@ -326,6 +337,8 @@ final class KeyGridView: UIView, UIInputViewAudioFeedback {
         for k in keys {
             let special = k.isSpecial
             k.backgroundColor = special ? theme.special : theme.key
+            k.layer.borderColor = theme.border.cgColor
+            k.layer.shadowOpacity = theme.shadowOpacity
             k.label.textColor = theme.text
             k.icon.tintColor = theme.text
             k.icon.image = nil
@@ -340,7 +353,7 @@ final class KeyGridView: UIView, UIInputViewAudioFeedback {
             case .shift:
                 let name = shift == .off ? "shift" : (shift == .on ? "shift.fill" : "capslock.fill")
                 k.icon.image = UIImage(systemName: name, withConfiguration: UIImage.SymbolConfiguration(pointSize: 18, weight: symbolWeight))
-                if shift != .off { k.backgroundColor = theme.key }
+                if shift != .off { k.backgroundColor = theme.key; k.icon.tintColor = theme.accent }
             case .delete:
                 k.icon.image = UIImage(systemName: "delete.left", withConfiguration: UIImage.SymbolConfiguration(pointSize: 18, weight: symbolWeight))
             case .page:
@@ -363,10 +376,10 @@ final class KeyGridView: UIView, UIInputViewAudioFeedback {
                 } else {
                     k.icon.image = UIImage(systemName: "return.left", withConfiguration: UIImage.SymbolConfiguration(pointSize: 18, weight: symbolWeight))
                 }
-                if returnAccent {
-                    k.backgroundColor = theme.accent
-                    k.label.textColor = .white
-                }
+                // green return key (white label/icon) in every field
+                k.backgroundColor = theme.accent
+                k.label.textColor = .white
+                k.icon.tintColor = .white
             }
         }
     }
@@ -374,19 +387,28 @@ final class KeyGridView: UIView, UIInputViewAudioFeedback {
     private func setPressed(_ k: KeyCapView, _ on: Bool) {
         if on {
             switch k.kind {
-            case .char: break // the pop-up bubble shows the press
+            case .char: return // the pop-up bubble shows the press
             case .space: k.backgroundColor = theme.pressed
+            case .ret: k.backgroundColor = theme.accent.withAlphaComponent(0.72)
             default: k.backgroundColor = theme.specialPressed
+            }
+            // quick press-in (animations never delay the key action, which already ran)
+            UIView.animate(withDuration: 0.07, delay: 0, options: [.allowUserInteraction, .beginFromCurrentState, .curveEaseOut]) {
+                k.transform = CGAffineTransform(scaleX: 0.94, y: 0.94)
             }
         } else {
             updateKeyColor(k)
+            if k.transform != .identity {
+                UIView.animate(withDuration: 0.18, delay: 0, usingSpringWithDamping: 0.6, initialSpringVelocity: 0.8,
+                               options: [.allowUserInteraction, .beginFromCurrentState]) { k.transform = .identity }
+            }
         }
     }
 
     private func updateKeyColor(_ k: KeyCapView) {
         k.backgroundColor = k.isSpecial ? theme.special : theme.key
         if k.kind == .shift && shift != .off { k.backgroundColor = theme.key }
-        if k.kind == .ret && returnAccent { k.backgroundColor = theme.accent }
+        if k.kind == .ret { k.backgroundColor = theme.accent }
     }
 
     // MARK: Popups

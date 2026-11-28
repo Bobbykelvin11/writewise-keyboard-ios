@@ -1,7 +1,8 @@
 import SwiftUI
 
 enum Brand {
-    static let accent = Color(red: 0.42, green: 0.36, blue: 0.91)
+    static let accent = Color(red: 0.082, green: 0.769, blue: 0.494)   // #15C47E
+    static let accentSoft = Color(red: 0.082, green: 0.769, blue: 0.494).opacity(0.14)
     static let teal = Color(red: 0.13, green: 0.79, blue: 0.59)
 }
 
