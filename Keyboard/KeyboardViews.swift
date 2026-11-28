@@ -2,140 +2,139 @@ import SwiftUI
 
 struct Palette {
     let dark: Bool
-    var background: Color { dark ? Color(white: 0.11) : Color(red: 0.82, green: 0.84, blue: 0.87) }
-    var key: Color { dark ? Color(white: 0.38) : .white }
-    var special: Color { dark ? Color(white: 0.24) : Color(red: 0.67, green: 0.70, blue: 0.75) }
-    var pressed: Color { dark ? Color(white: 0.55) : Color(white: 0.85) }
+    var background: Color { dark ? Color(white: 0.10) : Color(red: 0.82, green: 0.84, blue: 0.87) }
     var text: Color { dark ? .white : .black }
-    var subtle: Color { dark ? Color(white: 0.65) : Color(white: 0.38) }
-    var card: Color { dark ? Color(white: 0.20) : Color.white.opacity(0.9) }
-    var shadow: Color { dark ? .black.opacity(0.5) : Color(white: 0.45).opacity(0.5) }
+    var subtle: Color { dark ? Color(white: 0.65) : Color(white: 0.36) }
+    var card: Color { dark ? Color(white: 0.22) : Color.white }
+    var cardShadow: Color { .black.opacity(dark ? 0.4 : 0.12) }
 }
 
-// MARK: Root
+// MARK: Top bar (toolbar + optional AI prompt bar)
 
-struct KeyboardRootView: View {
-    @ObservedObject var model: KeyboardModel
+struct TopBarView: View {
+    let model: KeyboardModel
+    @ObservedObject var ui: UIState
 
     var body: some View {
-        let pal = Palette(dark: model.isDark)
+        let pal = Palette(dark: ui.isDark)
         VStack(spacing: 0) {
-            ToolbarView(model: model, pal: pal)
-                .frame(height: 46)
-            Group {
-                switch model.panel {
-                case .none:
-                    KeysView(model: model, pal: pal)
-                case .issues:
-                    IssuesPanel(model: model, pal: pal)
-                case .assistant:
-                    if model.promptFocused {
-                        VStack(spacing: 0) {
-                            PromptBar(model: model, pal: pal).frame(height: 50)
-                            KeysView(model: model, pal: pal)
-                        }
-                    } else {
-                        AssistantPanel(model: model, pal: pal)
-                    }
-                }
+            ToolbarView(model: model, ui: ui, pal: pal)
+                .frame(height: KeyboardViewController.toolbarHeight)
+            if ui.promptFocused {
+                PromptBar(model: model, ui: ui, pal: pal)
+                    .frame(height: KeyboardViewController.promptHeight)
             }
-            .frame(maxHeight: .infinity)
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .background(pal.background)
-        .environment(\.colorScheme, model.isDark ? .dark : .light)
+        .environment(\.colorScheme, ui.isDark ? .dark : .light)
     }
 }
 
-// MARK: Toolbar
-
 struct ToolbarView: View {
-    @ObservedObject var model: KeyboardModel
+    let model: KeyboardModel
+    @ObservedObject var ui: UIState
     let pal: Palette
 
     var worstColor: Color {
-        if model.issues.contains(where: { $0.kind == .spelling }) { return WritingIssue.Kind.spelling.color }
-        if model.issues.contains(where: { $0.kind == .grammar }) { return WritingIssue.Kind.grammar.color }
-        return model.issues.first?.kind.color ?? Brand.teal
+        if ui.issues.contains(where: { $0.kind == .spelling }) { return WritingIssue.Kind.spelling.color }
+        if ui.issues.contains(where: { $0.kind == .grammar }) { return WritingIssue.Kind.grammar.color }
+        return ui.issues.first?.kind.color ?? Brand.teal
     }
 
     var body: some View {
         HStack(spacing: 6) {
-            Button(action: model.toggleIssues) {
-                ZStack(alignment: .topTrailing) {
-                    Circle().fill(Brand.accent).frame(width: 34, height: 34)
-                        .overlay(Text("W").font(.system(size: 17, weight: .heavy, design: .rounded)).foregroundColor(.white))
-                    if model.issues.isEmpty {
-                        Image(systemName: "checkmark.circle.fill")
-                            .font(.system(size: 13, weight: .bold))
-                            .foregroundColor(Brand.teal)
-                            .background(Circle().fill(pal.background))
-                            .offset(x: 4, y: -3)
-                    } else {
-                        Text("\(model.issues.count)")
-                            .font(.system(size: 11, weight: .bold))
-                            .foregroundColor(.white)
-                            .padding(.horizontal, 5).padding(.vertical, 1)
-                            .background(Capsule().fill(worstColor))
-                            .overlay(Capsule().stroke(pal.background, lineWidth: 1.5))
-                            .offset(x: 6, y: -4)
-                    }
-                }
-            }
-            .buttonStyle(.plain)
+            Button(action: model.toggleIssues) { badge }
+                .buttonStyle(PressScale())
 
             center
                 .frame(maxWidth: .infinity)
+                .clipped()
 
-            ToolIcon(system: "wand.and.stars", active: model.panel == .assistant && model.tab == .rewrite, pal: pal) {
+            ToolIcon(system: "wand.and.stars", active: ui.panel == .assistant && ui.tab == .rewrite, pal: pal) {
                 model.openAssistant(.rewrite)
             }
-            ToolIcon(system: "sparkles", active: model.panel == .assistant && model.tab == .ai, pal: pal) {
+            ToolIcon(system: "sparkles", active: ui.panel == .assistant && ui.tab == .ai, pal: pal) {
                 model.openAssistant(.ai)
             }
-            ToolIcon(system: model.listening ? "stop.circle.fill" : "mic.fill", active: model.listening, pal: pal, tint: model.listening ? .red : nil) {
+            ToolIcon(system: ui.panel == .dictation ? "checkmark" : "mic.fill", active: ui.panel == .dictation, pal: pal) {
                 model.micTapped()
             }
         }
         .padding(.horizontal, 6)
     }
 
-    @ViewBuilder var center: some View {
-        if model.listening {
-            HStack(spacing: 6) {
-                Circle().fill(Color.red).frame(width: 8, height: 8)
-                Text(model.liveTranscript.isEmpty ? "Listening…" : model.liveTranscript)
-                    .font(.system(size: 14)).foregroundColor(pal.text).lineLimit(1).truncationMode(.head)
-            }
-        } else if let t = model.toast {
-            Text(t).font(.system(size: 13, weight: .medium)).foregroundColor(pal.text).lineLimit(2).multilineTextAlignment(.center)
-        } else if model.pasteChip {
-            Button(action: model.pasteDictation) {
-                Label("Paste dictation", systemImage: "doc.on.clipboard")
-                    .font(.system(size: 14, weight: .semibold))
-                    .padding(.horizontal, 10).padding(.vertical, 6)
-                    .background(Capsule().fill(Brand.accent)).foregroundColor(.white)
-            }.buttonStyle(.plain)
-        } else if !model.issues.isEmpty && model.panel == .none {
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 6) {
-                    ForEach(model.issues.prefix(8)) { issue in
-                        IssueCard(issue: issue, pal: pal) { model.apply(issue) }
+    var badge: some View {
+        ZStack(alignment: .topTrailing) {
+            Circle().fill(LinearGradient(colors: [Brand.accent, Color(red: 0.30, green: 0.24, blue: 0.80)], startPoint: .top, endPoint: .bottom))
+                .frame(width: 34, height: 34)
+                .overlay(Text("W").font(.system(size: 17, weight: .heavy, design: .rounded)).foregroundColor(.white))
+            if ui.issues.isEmpty {
+                Group {
+                    if let t = ui.tone {
+                        Text(t.emoji).font(.system(size: 12))
+                    } else {
+                        Image(systemName: "checkmark.circle.fill").font(.system(size: 13, weight: .bold)).foregroundColor(Brand.teal)
                     }
                 }
+                .background(Circle().fill(pal.background).padding(-1))
+                .offset(x: 5, y: -4)
+                .transition(.scale.combined(with: .opacity))
+            } else {
+                Text("\(ui.issues.count)")
+                    .font(.system(size: 11, weight: .bold))
+                    .foregroundColor(.white)
+                    .padding(.horizontal, 5).padding(.vertical, 1)
+                    .background(Capsule().fill(worstColor))
+                    .overlay(Capsule().stroke(pal.background, lineWidth: 1.5))
+                    .offset(x: 6, y: -4)
+                    .transition(.scale.combined(with: .opacity))
+                    .id(ui.issues.count)
+            }
+        }
+        .animation(.spring(response: 0.3, dampingFraction: 0.7), value: ui.issues.count)
+    }
+
+    @ViewBuilder var center: some View {
+        if let t = ui.toast {
+            Text(t).font(.system(size: 13, weight: .medium)).foregroundColor(pal.text)
+                .lineLimit(2).multilineTextAlignment(.center)
+                .transition(.opacity)
+        } else if ui.panel == .dictation {
+            Text("Voice typing").font(.system(size: 14, weight: .semibold)).foregroundColor(pal.subtle)
+        } else if !ui.issues.isEmpty && ui.panel == .none {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    ForEach(ui.issues.prefix(8)) { issue in
+                        IssueCard(issue: issue, pal: pal) { model.apply(issue) }
+                            .transition(.asymmetric(insertion: .move(edge: .trailing).combined(with: .opacity),
+                                                    removal: .scale(scale: 0.8).combined(with: .opacity)))
+                    }
+                }
+                .padding(.vertical, 2)
             }
         } else {
             HStack(spacing: 0) {
-                ForEach(Array(model.predictions.enumerated()), id: \.offset) { idx, w in
-                    if idx > 0 { Rectangle().fill(pal.subtle.opacity(0.35)).frame(width: 1, height: 22) }
+                ForEach(Array(ui.predictions.enumerated()), id: \.offset) { idx, w in
+                    if idx > 0 { Rectangle().fill(pal.subtle.opacity(0.3)).frame(width: 1, height: 22) }
                     Button { model.choosePrediction(w) } label: {
-                        Text(w).font(.system(size: 16)).foregroundColor(pal.text).lineLimit(1)
-                            .frame(maxWidth: .infinity, minHeight: 36)
+                        Text(w).font(.system(size: 16, weight: idx == 1 ? .medium : .regular)).foregroundColor(pal.text).lineLimit(1)
+                            .frame(maxWidth: .infinity, minHeight: 38)
                             .contentShape(Rectangle())
-                    }.buttonStyle(.plain)
+                    }
+                    .buttonStyle(PressScale())
                 }
             }
         }
+    }
+}
+
+struct PressScale: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .scaleEffect(configuration.isPressed ? 0.92 : 1)
+            .opacity(configuration.isPressed ? 0.8 : 1)
+            .animation(.spring(response: 0.22, dampingFraction: 0.7), value: configuration.isPressed)
     }
 }
 
@@ -143,18 +142,17 @@ struct ToolIcon: View {
     let system: String
     let active: Bool
     let pal: Palette
-    var tint: Color? = nil
     let action: () -> Void
 
     var body: some View {
         Button(action: action) {
             Image(systemName: system)
                 .font(.system(size: 16, weight: .semibold))
-                .foregroundColor(tint ?? (active ? .white : Brand.accent))
+                .foregroundColor(active ? .white : Brand.accent)
                 .frame(width: 34, height: 34)
-                .background(Circle().fill(active ? Brand.accent : pal.card))
+                .background(Circle().fill(active ? Brand.accent : pal.card).shadow(color: pal.cardShadow, radius: 1, y: 1))
         }
-        .buttonStyle(.plain)
+        .buttonStyle(PressScale())
     }
 }
 
@@ -171,262 +169,166 @@ struct IssueCard: View {
         Button(action: action) {
             VStack(spacing: 2) {
                 HStack(spacing: 4) {
-                    Text(show(issue.original)).strikethrough().foregroundColor(pal.subtle).lineLimit(1)
+                    Text(show(issue.original)).strikethrough(color: issue.kind.color).foregroundColor(pal.subtle).lineLimit(1)
                     Image(systemName: "arrow.right").font(.system(size: 9, weight: .bold)).foregroundColor(pal.subtle)
                     Text(show(issue.replacement)).fontWeight(.semibold).foregroundColor(pal.text).lineLimit(1)
                 }
                 .font(.system(size: 14))
                 Capsule().fill(issue.kind.color).frame(height: 3)
             }
-            .padding(.horizontal, 8).padding(.top, 5).padding(.bottom, 3)
-            .background(RoundedRectangle(cornerRadius: 9).fill(pal.card))
+            .padding(.horizontal, 9).padding(.top, 6).padding(.bottom, 3)
+            .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(pal.card).shadow(color: pal.cardShadow, radius: 1, y: 1))
         }
-        .buttonStyle(.plain)
+        .buttonStyle(PressScale())
     }
 }
 
-// MARK: Keys
-
-struct KeyCap<Label: View>: View {
-    let bg: Color
-    let pressedBG: Color
-    let shadow: Color
-    let action: () -> Void
-    let label: Label
-    @State private var pressed = false
-
-    init(bg: Color, pressedBG: Color, shadow: Color, action: @escaping () -> Void, @ViewBuilder label: () -> Label) {
-        self.bg = bg
-        self.pressedBG = pressedBG
-        self.shadow = shadow
-        self.action = action
-        self.label = label()
-    }
-
-    var body: some View {
-        ZStack {
-            RoundedRectangle(cornerRadius: 6)
-                .fill(pressed ? pressedBG : bg)
-                .shadow(color: shadow, radius: 0, x: 0, y: 1)
-            label
-        }
-        .padding(.horizontal, 3)
-        .padding(.vertical, 5)
-        .contentShape(Rectangle())
-        .gesture(
-            DragGesture(minimumDistance: 0)
-                .onChanged { _ in if !pressed { pressed = true } }
-                .onEnded { _ in
-                    pressed = false
-                    action()
-                }
-        )
-    }
-}
-
-struct RepeatKey: View {
-    let pal: Palette
-    let action: () -> Void
-    @State private var pressed = false
-    @State private var timer: Timer?
-
-    var body: some View {
-        ZStack {
-            RoundedRectangle(cornerRadius: 6)
-                .fill(pressed ? pal.key : pal.special)
-                .shadow(color: pal.shadow, radius: 0, x: 0, y: 1)
-            Image(systemName: pressed ? "delete.left.fill" : "delete.left")
-                .font(.system(size: 19, weight: .regular))
-                .foregroundColor(pal.text)
-        }
-        .padding(.horizontal, 3)
-        .padding(.vertical, 5)
-        .contentShape(Rectangle())
-        .gesture(
-            DragGesture(minimumDistance: 0)
-                .onChanged { _ in
-                    guard !pressed else { return }
-                    pressed = true
-                    action()
-                    timer?.invalidate()
-                    timer = Timer.scheduledTimer(withTimeInterval: 0.45, repeats: false) { _ in
-                        guard pressed else { return }
-                        timer = Timer.scheduledTimer(withTimeInterval: 0.07, repeats: true) { _ in action() }
-                    }
-                }
-                .onEnded { _ in
-                    pressed = false
-                    timer?.invalidate()
-                    timer = nil
-                }
-        )
-    }
-}
-
-struct KeysView: View {
-    @ObservedObject var model: KeyboardModel
+struct PromptBar: View {
+    let model: KeyboardModel
+    @ObservedObject var ui: UIState
     let pal: Palette
 
-    let lettersRows: [[String]] = [
-        ["q", "w", "e", "r", "t", "y", "u", "i", "o", "p"],
-        ["a", "s", "d", "f", "g", "h", "j", "k", "l"],
-        ["z", "x", "c", "v", "b", "n", "m"],
-    ]
-    let numberRows: [[String]] = [
-        ["1", "2", "3", "4", "5", "6", "7", "8", "9", "0"],
-        ["-", "/", ":", ";", "(", ")", "$", "&", "@", "\""],
-        [".", ",", "?", "!", "'"],
-    ]
-    let symbolRows: [[String]] = [
-        ["[", "]", "{", "}", "#", "%", "^", "*", "+", "="],
-        ["_", "\\", "|", "~", "<", ">", "€", "£", "¥", "•"],
-        [".", ",", "?", "!", "'"],
-    ]
-
-    var rows: [[String]] {
-        switch model.page {
-        case .letters: return lettersRows
-        case .numbers: return numberRows
-        case .symbols: return symbolRows
+    var body: some View {
+        HStack(spacing: 6) {
+            HStack(spacing: 4) {
+                Image(systemName: "sparkles").foregroundColor(Brand.accent)
+                Text(ui.prompt.isEmpty ? "Ask AI to write anything…" : ui.prompt)
+                    .foregroundColor(ui.prompt.isEmpty ? pal.subtle : pal.text)
+                    .lineLimit(1).truncationMode(.head)
+                BlinkingCaret()
+                Spacer(minLength: 0)
+            }
+            .font(.system(size: 15))
+            .padding(.horizontal, 10).frame(height: 36)
+            .background(RoundedRectangle(cornerRadius: 18).fill(pal.card))
+            Button { model.setPromptFocused(false) } label: {
+                Text("Done").font(.system(size: 14, weight: .semibold)).foregroundColor(Brand.accent)
+            }.buttonStyle(PressScale())
+            Button { model.run(.compose) } label: {
+                Image(systemName: "arrow.up.circle.fill").font(.system(size: 28)).foregroundColor(Brand.accent)
+            }.buttonStyle(PressScale())
         }
+        .padding(.horizontal, 8)
     }
+}
+
+struct BlinkingCaret: View {
+    @State private var on = true
+    var body: some View {
+        Rectangle().fill(Brand.accent).frame(width: 2, height: 18)
+            .opacity(on ? 1 : 0)
+            .onAppear { withAnimation(.easeInOut(duration: 0.5).repeatForever()) { on = false } }
+    }
+}
+
+// MARK: Overlay over the keys (issues, rewrite/AI, voice)
+
+struct OverlayView: View {
+    let model: KeyboardModel
+    @ObservedObject var ui: UIState
+    let dict: DictationState
 
     var body: some View {
-        GeometryReader { geo in
-            let unit = (geo.size.width - 6) / 10
-            let rowH: CGFloat = 54
-            VStack(spacing: 0) {
-                HStack(spacing: 0) {
-                    ForEach(rows[0], id: \.self) { k in charKey(k).frame(width: unit, height: rowH) }
-                }
-                HStack(spacing: 0) {
-                    ForEach(rows[1], id: \.self) { k in charKey(k).frame(width: unit, height: rowH) }
-                }
-                HStack(spacing: 0) {
-                    if model.page == .letters {
-                        shiftKey.frame(width: unit * 1.4, height: rowH)
-                    } else {
-                        textKey(model.page == .numbers ? "#+=" : "123", action: model.toggleSymbols)
-                            .frame(width: unit * 1.4, height: rowH)
-                    }
-                    Spacer(minLength: 0)
-                    ForEach(rows[2], id: \.self) { k in
-                        charKey(k).frame(width: model.page == .letters ? unit : unit * 1.4, height: rowH)
-                    }
-                    Spacer(minLength: 0)
-                    RepeatKey(pal: pal) { model.backspace() }
-                        .frame(width: unit * 1.4, height: rowH)
-                }
-                HStack(spacing: 0) {
-                    textKey(model.page == .letters ? "123" : "ABC", action: model.togglePage)
-                        .frame(width: unit * 1.25, height: rowH)
-                    if model.showGlobe {
-                        KeyCap(bg: pal.special, pressedBG: pal.key, shadow: pal.shadow, action: model.nextKeyboard) {
-                            Image(systemName: "globe").font(.system(size: 18)).foregroundColor(pal.text)
-                        }
-                        .frame(width: unit * 1.1, height: rowH)
-                    }
-                    KeyCap(bg: pal.key, pressedBG: pal.pressed, shadow: pal.shadow, action: model.space) {
-                        Text("space").font(.system(size: 16)).foregroundColor(pal.text)
-                    }
-                    .frame(maxWidth: .infinity)
-                    .frame(height: rowH)
-                    .simultaneousGesture(LongPressGesture(minimumDuration: 0.6).onEnded { _ in model.learnTrailingWord() })
-                    KeyCap(bg: model.returnLabel == "return" ? pal.special : Brand.accent, pressedBG: pal.key, shadow: pal.shadow, action: model.returnKey) {
-                        Text(model.promptFocused ? "write" : model.returnLabel)
-                            .font(.system(size: 16, weight: model.returnLabel == "return" ? .regular : .semibold))
-                            .foregroundColor(model.returnLabel == "return" && !model.promptFocused ? pal.text : .white)
-                    }
-                    .frame(width: unit * 2.2, height: rowH)
+        let pal = Palette(dark: ui.isDark)
+        Group {
+            switch ui.panel {
+            case .none: Color.clear
+            case .issues: IssuesPanel(model: model, ui: ui, pal: pal)
+            case .assistant: AssistantPanel(model: model, ui: ui, pal: pal)
+            case .dictation: DictationOverlay(model: model, dict: dict, pal: pal)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(pal.background)
+        .environment(\.colorScheme, ui.isDark ? .dark : .light)
+    }
+}
+
+struct ToneLine: View {
+    let model: KeyboardModel
+    let tone: ToneResult?
+    let pal: Palette
+
+    var body: some View {
+        if let t = tone {
+            HStack(spacing: 6) {
+                Text(t.emoji)
+                Text("Sounds: ").foregroundColor(pal.subtle) + Text(t.label).bold().foregroundColor(pal.text)
+                Spacer(minLength: 4)
+                if let s = t.suggestion {
+                    Button { model.run(s) } label: {
+                        Text("Make it \(s.title.lowercased())")
+                            .font(.system(size: 12, weight: .semibold))
+                            .padding(.horizontal, 8).padding(.vertical, 4)
+                            .background(Capsule().fill(Brand.accent.opacity(0.15)))
+                            .foregroundColor(Brand.accent)
+                    }.buttonStyle(PressScale())
                 }
             }
-            .padding(.horizontal, 3)
-            .padding(.top, 2)
-        }
-    }
-
-    func label(_ k: String) -> String {
-        (model.page == .letters && model.shift != .off) ? k.uppercased() : k
-    }
-
-    func charKey(_ k: String) -> some View {
-        let l = label(k)
-        return KeyCap(bg: pal.key, pressedBG: pal.pressed, shadow: pal.shadow, action: { model.tapKey(l) }) {
-            Text(l).font(.system(size: 23)).foregroundColor(pal.text)
-        }
-    }
-
-    func textKey(_ t: String, action: @escaping () -> Void) -> some View {
-        KeyCap(bg: pal.special, pressedBG: pal.key, shadow: pal.shadow, action: action) {
-            Text(t).font(.system(size: 16)).foregroundColor(pal.text)
-        }
-    }
-
-    var shiftKey: some View {
-        let icon: String
-        switch model.shift {
-        case .off: icon = "shift"
-        case .on: icon = "shift.fill"
-        case .locked: icon = "capslock.fill"
-        }
-        return KeyCap(bg: model.shift == .off ? pal.special : pal.key, pressedBG: pal.pressed, shadow: pal.shadow, action: model.tapShift) {
-            Image(systemName: icon).font(.system(size: 18)).foregroundColor(pal.text)
+            .font(.system(size: 13))
         }
     }
 }
 
-// MARK: Issues panel
-
 struct IssuesPanel: View {
-    @ObservedObject var model: KeyboardModel
+    let model: KeyboardModel
+    @ObservedObject var ui: UIState
     let pal: Palette
 
     var body: some View {
         VStack(spacing: 6) {
             HStack {
-                Text(model.issues.isEmpty ? "All clear" : "\(model.issues.count) suggestion\(model.issues.count == 1 ? "" : "s")")
+                Text(ui.issues.isEmpty ? "All clear" : "\(ui.issues.count) suggestion\(ui.issues.count == 1 ? "" : "s")")
                     .font(.system(size: 15, weight: .bold)).foregroundColor(pal.text)
                 Spacer()
-                if !model.issues.isEmpty {
+                if !ui.issues.isEmpty {
                     Button(action: model.fixAllIssues) {
                         Label("Fix all", systemImage: "checkmark.seal.fill")
                             .font(.system(size: 14, weight: .semibold))
                             .padding(.horizontal, 10).padding(.vertical, 5)
                             .background(Capsule().fill(Brand.accent)).foregroundColor(.white)
-                    }.buttonStyle(.plain)
+                    }.buttonStyle(PressScale())
                 }
                 Button(action: model.closePanel) {
                     Image(systemName: "xmark.circle.fill").font(.system(size: 22)).foregroundColor(pal.subtle)
-                }.buttonStyle(.plain)
+                }.buttonStyle(PressScale())
             }
-            if model.issues.isEmpty {
+            ToneLine(model: model, tone: ui.tone, pal: pal)
+            if ui.issues.isEmpty {
                 VStack(spacing: 6) {
                     Image(systemName: "checkmark.seal.fill").font(.system(size: 30)).foregroundColor(Brand.teal)
                     Text("No spelling or grammar issues found.").foregroundColor(pal.text).font(.system(size: 14))
-                    Text("Tip: long-press space to add the last word to your dictionary.").foregroundColor(pal.subtle).font(.system(size: 12))
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 ScrollView {
                     VStack(spacing: 6) {
-                        ForEach(model.issues) { issue in
-                            Button { model.apply(issue) } label: {
-                                HStack(alignment: .top, spacing: 8) {
-                                    Capsule().fill(issue.kind.color).frame(width: 4)
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        Text("\(issue.kind.label) · \(issue.message)").font(.system(size: 12)).foregroundColor(pal.subtle)
-                                        HStack(spacing: 6) {
-                                            Text(issue.original).strikethrough().foregroundColor(pal.subtle)
-                                            Image(systemName: "arrow.right").font(.system(size: 10))
-                                            Text(issue.replacement).fontWeight(.semibold).foregroundColor(pal.text)
-                                        }.font(.system(size: 15)).lineLimit(1)
-                                    }
-                                    Spacer()
-                                    Text("Accept").font(.system(size: 13, weight: .semibold)).foregroundColor(Brand.accent)
+                        ForEach(ui.issues) { issue in
+                            HStack(alignment: .center, spacing: 8) {
+                                Capsule().fill(issue.kind.color).frame(width: 4, height: 34)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text("\(issue.kind.label) · \(issue.message)").font(.system(size: 12)).foregroundColor(pal.subtle).lineLimit(1)
+                                    HStack(spacing: 6) {
+                                        Text(issue.original).strikethrough().foregroundColor(pal.subtle)
+                                        Image(systemName: "arrow.right").font(.system(size: 10))
+                                        Text(issue.replacement).fontWeight(.semibold).foregroundColor(pal.text)
+                                    }.font(.system(size: 15)).lineLimit(1)
                                 }
-                                .padding(8)
-                                .background(RoundedRectangle(cornerRadius: 10).fill(pal.card))
-                            }.buttonStyle(.plain)
+                                Spacer()
+                                if issue.kind == .spelling {
+                                    Button { model.addToDictionary(issue) } label: {
+                                        Image(systemName: "book.closed").foregroundColor(pal.subtle)
+                                    }.buttonStyle(PressScale())
+                                }
+                                Button { model.apply(issue) } label: {
+                                    Text("Accept").font(.system(size: 13, weight: .semibold)).foregroundColor(.white)
+                                        .padding(.horizontal, 10).padding(.vertical, 5)
+                                        .background(Capsule().fill(Brand.accent))
+                                }.buttonStyle(PressScale())
+                            }
+                            .padding(8)
+                            .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(pal.card))
+                            .transition(.opacity.combined(with: .move(edge: .leading)))
                         }
                     }
                 }
@@ -436,45 +338,44 @@ struct IssuesPanel: View {
     }
 }
 
-// MARK: Assistant (Rewrite + AI Write)
-
 struct AssistantPanel: View {
-    @ObservedObject var model: KeyboardModel
+    let model: KeyboardModel
+    @ObservedObject var ui: UIState
     let pal: Palette
 
     var body: some View {
         VStack(spacing: 6) {
             HStack(spacing: 8) {
-                Picker("", selection: $model.tab) {
+                Picker("", selection: $ui.tab) {
                     Text("Rewrite").tag(AssistantTab.rewrite)
                     Text("AI Write").tag(AssistantTab.ai)
                 }
                 .pickerStyle(.segmented)
                 Button(action: model.closePanel) {
                     Image(systemName: "xmark.circle.fill").font(.system(size: 22)).foregroundColor(pal.subtle)
-                }.buttonStyle(.plain)
+                }.buttonStyle(PressScale())
             }
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 6) {
-                    ForEach(model.tab == .rewrite ? WriteAction.toneSet : WriteAction.aiQuick) { a in
+                    ForEach(ui.tab == .rewrite ? WriteAction.toneSet : WriteAction.aiQuick) { a in
+                        let on = ui.lastAction == a && (ui.busy || ui.result != nil)
                         Button { model.run(a) } label: {
                             Label(a.title, systemImage: a.icon)
                                 .font(.system(size: 13, weight: .semibold))
                                 .padding(.horizontal, 10).padding(.vertical, 7)
-                                .background(Capsule().fill(model.lastAction == a && (model.busy || model.result != nil) ? Brand.accent : pal.card))
-                                .foregroundColor(model.lastAction == a && (model.busy || model.result != nil) ? .white : pal.text)
-                        }.buttonStyle(.plain)
+                                .background(Capsule().fill(on ? Brand.accent : pal.card))
+                                .foregroundColor(on ? .white : pal.text)
+                        }.buttonStyle(PressScale())
                     }
                 }
             }
-            if model.tab == .ai {
+            if ui.tab == .ai {
                 HStack(spacing: 6) {
-                    Button { model.promptFocused = true } label: {
+                    Button { model.setPromptFocused(true) } label: {
                         HStack {
                             Image(systemName: "sparkles").foregroundColor(Brand.accent)
-                            Text(model.prompt.isEmpty ? "Ask AI to write anything…" : model.prompt)
-                                .foregroundColor(model.prompt.isEmpty ? pal.subtle : pal.text)
-                                .lineLimit(1)
+                            Text(ui.prompt.isEmpty ? "Ask AI to write anything…" : ui.prompt)
+                                .foregroundColor(ui.prompt.isEmpty ? pal.subtle : pal.text).lineLimit(1)
                             Spacer()
                         }
                         .font(.system(size: 14))
@@ -483,27 +384,27 @@ struct AssistantPanel: View {
                     }.buttonStyle(.plain)
                     Button { model.run(.compose) } label: {
                         Image(systemName: "arrow.up.circle.fill").font(.system(size: 28)).foregroundColor(Brand.accent)
-                    }.buttonStyle(.plain)
+                    }.buttonStyle(PressScale())
                 }
+            } else if ui.result == nil && !ui.busy {
+                ToneLine(model: model, tone: ui.tone, pal: pal)
             }
-            resultArea
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            resultArea.frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .padding(8)
     }
 
     @ViewBuilder var resultArea: some View {
-        if model.busy {
+        if ui.busy {
             VStack(spacing: 6) {
                 ProgressView()
                 Text("Writing…").font(.system(size: 13)).foregroundColor(pal.subtle)
             }
-        } else if let r = model.result {
+        } else if let r = ui.result {
             VStack(spacing: 6) {
                 ScrollView {
                     Text(r).font(.system(size: 15)).foregroundColor(pal.text)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(8)
+                        .frame(maxWidth: .infinity, alignment: .leading).padding(8)
                 }
                 .background(RoundedRectangle(cornerRadius: 10).fill(pal.card))
                 HStack(spacing: 8) {
@@ -511,18 +412,19 @@ struct AssistantPanel: View {
                     ResultButton(title: "Replace", icon: "arrow.2.squarepath", filled: true, pal: pal, action: model.replaceWithResult)
                     ResultButton(title: "Retry", icon: "arrow.clockwise", filled: false, pal: pal, action: model.retry)
                     Spacer(minLength: 0)
-                    Text(model.resultEngine).font(.system(size: 10)).foregroundColor(pal.subtle).lineLimit(2)
+                    Text(ui.resultEngine).font(.system(size: 10)).foregroundColor(pal.subtle).lineLimit(2)
                 }
             }
-        } else if let e = model.errorText {
+            .transition(.move(edge: .bottom).combined(with: .opacity))
+        } else if let e = ui.errorText {
             Text(e).font(.system(size: 13)).foregroundColor(.red).multilineTextAlignment(.center).padding(.horizontal)
         } else {
             VStack(spacing: 4) {
-                Text(model.tab == .rewrite
+                Text(ui.tab == .rewrite
                      ? "Rewrites the text in this box. Select text first to change only that part."
                      : "Write a reply uses the text here (or what you copied). Compose writes from your prompt.")
                     .font(.system(size: 12)).foregroundColor(pal.subtle).multilineTextAlignment(.center)
-                Text("Engine: \(AIService.engineSummary(allowNetwork: model.fullAccess))")
+                Text("Engine: \(AIService.engineSummary(allowNetwork: ui.fullAccess))")
                     .font(.system(size: 11, weight: .semibold)).foregroundColor(Brand.accent)
             }
             .padding(.horizontal)
@@ -544,34 +446,131 @@ struct ResultButton: View {
                 .padding(.horizontal, 10).padding(.vertical, 6)
                 .background(Capsule().fill(filled ? Brand.accent : pal.card))
                 .foregroundColor(filled ? .white : pal.text)
-        }.buttonStyle(.plain)
+        }.buttonStyle(PressScale())
     }
 }
 
-struct PromptBar: View {
-    @ObservedObject var model: KeyboardModel
+// MARK: Voice typing overlay (on top of the keys, never leaves the keyboard)
+
+struct DictationOverlay: View {
+    let model: KeyboardModel
+    @ObservedObject var dict: DictationState
     let pal: Palette
 
     var body: some View {
-        HStack(spacing: 6) {
-            HStack(spacing: 4) {
-                Image(systemName: "sparkles").foregroundColor(Brand.accent)
-                Text(model.prompt.isEmpty ? "Ask AI to write anything…" : model.prompt)
-                    .foregroundColor(model.prompt.isEmpty ? pal.subtle : pal.text)
-                    .lineLimit(1).truncationMode(.head)
-                Rectangle().fill(Brand.accent).frame(width: 2, height: 18)
-                Spacer(minLength: 0)
+        if case .error(let e) = dict.phase {
+            errorView(e)
+        } else {
+            VStack(spacing: 8) {
+                HStack(spacing: 12) {
+                    ZStack {
+                        Circle().fill(Brand.accent.opacity(0.18))
+                            .frame(width: 58, height: 58)
+                            .scaleEffect(1 + dict.level * 0.6)
+                        Circle().fill(Brand.accent).frame(width: 44, height: 44)
+                        Image(systemName: "mic.fill").font(.system(size: 20, weight: .semibold)).foregroundColor(.white)
+                    }
+                    .animation(.spring(response: 0.18, dampingFraction: 0.6), value: dict.level)
+                    WaveBars(levels: dict.levels, color: Brand.accent)
+                        .frame(height: 40)
+                }
+                .padding(.horizontal, 12)
+                .padding(.top, 6)
+
+                ScrollViewReader { proxy in
+                    ScrollView {
+                        Text(transcriptText)
+                            .font(.system(size: 17))
+                            .foregroundColor(dict.transcript.isEmpty ? pal.subtle : pal.text)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.horizontal, 10)
+                            .id("end")
+                    }
+                    .onChange(of: dict.transcript) { _ in proxy.scrollTo("end", anchor: .bottom) }
+                }
+                .frame(maxHeight: .infinity)
+                .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(pal.card))
+                .padding(.horizontal, 10)
+
+                HStack(spacing: 10) {
+                    Button(action: model.cancelDictation) {
+                        Text("Cancel").font(.system(size: 15, weight: .semibold)).foregroundColor(pal.text)
+                            .padding(.horizontal, 16).padding(.vertical, 9)
+                            .background(Capsule().fill(pal.card))
+                    }.buttonStyle(PressScale())
+                    Spacer()
+                    Button { dict.polish.toggle() } label: {
+                        Label("Polish", systemImage: dict.polish ? "checkmark.circle.fill" : "circle")
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundColor(dict.polish ? Brand.accent : pal.subtle)
+                    }.buttonStyle(PressScale())
+                    Spacer()
+                    Button(action: model.finishDictation) {
+                        HStack(spacing: 6) {
+                            if dict.phase == .finishing { ProgressView().tint(.white) }
+                            Text("Done").font(.system(size: 15, weight: .bold))
+                        }
+                        .foregroundColor(.white)
+                        .padding(.horizontal, 20).padding(.vertical, 9)
+                        .background(Capsule().fill(Brand.accent))
+                    }.buttonStyle(PressScale())
+                }
+                .padding(.horizontal, 10)
+                .padding(.bottom, 8)
             }
-            .font(.system(size: 15))
-            .padding(.horizontal, 10).frame(height: 36)
-            .background(RoundedRectangle(cornerRadius: 18).fill(pal.card))
-            Button { model.promptFocused = false } label: {
-                Text("Done").font(.system(size: 14, weight: .semibold)).foregroundColor(Brand.accent)
-            }.buttonStyle(.plain)
-            Button { model.run(.compose) } label: {
-                Image(systemName: "arrow.up.circle.fill").font(.system(size: 28)).foregroundColor(Brand.accent)
-            }.buttonStyle(.plain)
         }
-        .padding(.horizontal, 8)
+    }
+
+    var transcriptText: String {
+        if !dict.transcript.isEmpty { return dict.transcript }
+        switch dict.phase {
+        case .starting: return "Starting the microphone…"
+        case .listening: return dict.onDevice ? "Listening… (on-device)" : "Listening…"
+        case .finishing: return "Finishing…"
+        case .error: return ""
+        }
+    }
+
+    func errorView(_ e: DictationError) -> some View {
+        VStack(spacing: 10) {
+            Image(systemName: e == .needsFullAccess ? "lock.shield" : "mic.slash.fill")
+                .font(.system(size: 30)).foregroundColor(Brand.accent)
+            Text(e.message).font(.system(size: 14)).foregroundColor(pal.text)
+                .multilineTextAlignment(.center).padding(.horizontal, 16)
+            HStack(spacing: 10) {
+                Button("Close", action: model.cancelDictation)
+                    .font(.system(size: 14, weight: .semibold))
+                    .padding(.horizontal, 14).padding(.vertical, 8)
+                    .background(Capsule().fill(pal.card))
+                Button("Try again", action: model.startDictation)
+                    .font(.system(size: 14, weight: .semibold)).foregroundColor(.white)
+                    .padding(.horizontal, 14).padding(.vertical, 8)
+                    .background(Capsule().fill(Brand.accent))
+            }
+            if e != .needsFullAccess {
+                Button { model.openApp("permissions") } label: {
+                    Text("Open WriteWise to allow access").font(.system(size: 12)).underline().foregroundColor(pal.subtle)
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+}
+
+struct WaveBars: View {
+    let levels: [CGFloat]
+    let color: Color
+
+    var body: some View {
+        GeometryReader { geo in
+            HStack(alignment: .center, spacing: 3) {
+                ForEach(Array(levels.enumerated()), id: \.offset) { _, l in
+                    Capsule().fill(color.opacity(0.35 + 0.65 * Double(l)))
+                        .frame(height: max(4, geo.size.height * l))
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .animation(.easeOut(duration: 0.1), value: levels)
+        }
     }
 }

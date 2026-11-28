@@ -1,58 +1,107 @@
 import UIKit
 import SwiftUI
-import AudioToolbox
 
 final class KeyboardViewController: UIInputViewController {
     let model = KeyboardModel()
-    private var host: UIHostingController<KeyboardRootView>?
-    private var heightConstraint: NSLayoutConstraint?
+    private let grid = KeyGridView()
+    private var topHost: UIHostingController<TopBarView>!
+    private var overlayHost: UIHostingController<OverlayView>!
+    private var topHeight: NSLayoutConstraint!
+    private var totalHeight: NSLayoutConstraint!
+
+    static let gridHeight: CGFloat = 216
+    static let toolbarHeight: CGFloat = 46
+    static let promptHeight: CGFloat = 48
 
     override func viewDidLoad() {
         super.viewDidLoad()
         model.controller = self
-        let h = UIHostingController(rootView: KeyboardRootView(model: model))
-        h.view.backgroundColor = .clear
-        h.view.translatesAutoresizingMaskIntoConstraints = false
-        if #available(iOS 16.4, *) { h.safeAreaRegions = [] }
-        addChild(h)
-        view.addSubview(h.view)
+        model.grid = grid
+        grid.delegate = model
+
+        topHost = UIHostingController(rootView: TopBarView(model: model, ui: model.ui))
+        overlayHost = UIHostingController(rootView: OverlayView(model: model, ui: model.ui, dict: model.dict))
+        for h in [topHost.view!, overlayHost.view!] {
+            h.backgroundColor = .clear
+            h.translatesAutoresizingMaskIntoConstraints = false
+        }
+        if #available(iOS 16.4, *) {
+            topHost.safeAreaRegions = []
+            overlayHost.safeAreaRegions = []
+        }
+        grid.translatesAutoresizingMaskIntoConstraints = false
+
+        addChild(topHost)
+        view.addSubview(topHost.view)
+        topHost.didMove(toParent: self)
+        view.addSubview(grid)            // above the toolbar so key pop-ups can overlap it
+        addChild(overlayHost)
+        view.addSubview(overlayHost.view)
+        overlayHost.didMove(toParent: self)
+        overlayHost.view.isHidden = true
+
+        topHeight = topHost.view.heightAnchor.constraint(equalToConstant: Self.toolbarHeight)
+        totalHeight = view.heightAnchor.constraint(equalToConstant: Self.toolbarHeight + Self.gridHeight)
+        totalHeight.priority = UILayoutPriority(999)
         NSLayoutConstraint.activate([
-            h.view.leadingAnchor.constraint(equalTo: view.leadingAnchor),
-            h.view.trailingAnchor.constraint(equalTo: view.trailingAnchor),
-            h.view.topAnchor.constraint(equalTo: view.topAnchor),
-            h.view.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+            topHost.view.topAnchor.constraint(equalTo: view.topAnchor),
+            topHost.view.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            topHost.view.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            topHeight,
+            grid.topAnchor.constraint(equalTo: topHost.view.bottomAnchor),
+            grid.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            grid.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            grid.heightAnchor.constraint(equalToConstant: Self.gridHeight),
+            overlayHost.view.topAnchor.constraint(equalTo: grid.topAnchor),
+            overlayHost.view.bottomAnchor.constraint(equalTo: grid.bottomAnchor),
+            overlayHost.view.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            overlayHost.view.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            totalHeight,
         ])
-        h.didMove(toParent: self)
-        host = h
-
-        let hc = view.heightAnchor.constraint(equalToConstant: model.desiredHeight)
-        hc.priority = UILayoutPriority(999)
-        hc.isActive = true
-        heightConstraint = hc
-
-        model.crashGuardCheck()
+        grid.apply(theme: KeyTheme(dark: false))
     }
 
-    func updateHeight() {
-        heightConstraint?.constant = model.desiredHeight
+    /// Only called when panels / prompt change, never per keystroke.
+    func layoutForState() {
+        let ui = model.ui
+        let top = Self.toolbarHeight + (ui.promptFocused ? Self.promptHeight : 0)
+        if topHeight.constant != top {
+            topHeight.constant = top
+            totalHeight.constant = top + Self.gridHeight
+        }
+        let showOverlay = ui.panel != .none && !ui.promptFocused
+        guard let ov = overlayHost.view, ov.isHidden == showOverlay else { return }
+        if showOverlay {
+            ov.alpha = 0
+            ov.transform = CGAffineTransform(translationX: 0, y: 14)
+            ov.isHidden = false
+            UIView.animate(withDuration: 0.38, delay: 0, usingSpringWithDamping: 0.86, initialSpringVelocity: 0.4, options: [.allowUserInteraction]) {
+                ov.alpha = 1
+                ov.transform = .identity
+            }
+        } else {
+            UIView.animate(withDuration: 0.16, animations: { ov.alpha = 0 }) { _ in
+                ov.isHidden = true
+                ov.alpha = 1
+            }
+        }
     }
 
     override func viewWillAppear(_ animated: Bool) {
         super.viewWillAppear(animated)
-        model.refreshEnvironment()
+        model.willAppear()
         model.checkPendingDictation()
-        model.scheduleRefresh()
     }
 
-    override func viewDidAppear(_ animated: Bool) {
-        super.viewDidAppear(animated)
-        model.checkPendingDictation()
+    override func viewWillDisappear(_ animated: Bool) {
+        super.viewWillDisappear(animated)
+        if model.ui.panel == .dictation { model.cancelDictation() }
     }
 
     override func textDidChange(_ textInput: UITextInput?) {
         super.textDidChange(textInput)
         model.refreshEnvironment()
-        model.scheduleRefresh()
+        model.scheduleCheck()
     }
 
     override func traitCollectionDidChange(_ previousTraitCollection: UITraitCollection?) {
@@ -60,12 +109,7 @@ final class KeyboardViewController: UIInputViewController {
         model.refreshEnvironment()
     }
 
-    func playClick() {
-        AudioServicesPlaySystemSound(1104)
-    }
-
-    /// Opens the container app. Keyboards can't use extensionContext.open, so walk the
-    /// responder chain to the UIApplication object and call open(_:options:completionHandler:).
+    /// Opens the container app (only used by the hidden fallback in the mic error message).
     @discardableResult
     func openContainer(_ url: URL) -> Bool {
         let sel = NSSelectorFromString("openURL:options:completionHandler:")
@@ -73,8 +117,7 @@ final class KeyboardViewController: UIInputViewController {
         while let r = responder {
             if r is UIApplication, r.responds(to: sel) {
                 typealias OpenFn = @convention(c) (AnyObject, Selector, NSURL, NSDictionary, AnyObject?) -> Void
-                let imp = r.method(for: sel)
-                let fn = unsafeBitCast(imp, to: OpenFn.self)
+                let fn = unsafeBitCast(r.method(for: sel), to: OpenFn.self)
                 fn(r, sel, url as NSURL, NSDictionary(), nil)
                 return true
             }

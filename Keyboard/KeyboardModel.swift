@@ -1,144 +1,199 @@
 import UIKit
 import SwiftUI
 
-enum KBPage { case letters, numbers, symbols }
-enum ShiftState { case off, on, locked }
-enum KBPanel { case none, issues, assistant }
+enum KBPanel: Equatable { case none, issues, assistant, dictation }
 enum AssistantTab: Hashable { case rewrite, ai }
 
-final class KeyboardModel: ObservableObject {
-    weak var controller: KeyboardViewController?
-    let store = SharedStore.shared
-    let engine = GrammarEngine.shared
-
-    @Published var page: KBPage = .letters
-    @Published var shift: ShiftState = .on
+/// State the SwiftUI toolbar / panels observe. Typing does NOT touch this
+/// (only debounced check results do), so keystrokes never re-render SwiftUI.
+final class UIState: ObservableObject {
     @Published var issues: [WritingIssue] = []
-    @Published var predictions: [String] = []
-    @Published var panel: KBPanel = .none { didSet { controller?.updateHeight() } }
+    @Published var predictions: [String] = ["I", "The", "Thanks"]
+    @Published var tone: ToneResult?
+    @Published var panel: KBPanel = .none
     @Published var tab: AssistantTab = .rewrite
     @Published var prompt = ""
-    @Published var promptFocused = false { didSet { controller?.updateHeight(); updateAutoShift() } }
+    @Published var promptFocused = false
     @Published var result: String?
     @Published var resultEngine = ""
     @Published var busy = false
     @Published var errorText: String?
     @Published var lastAction: WriteAction?
     @Published var isDark = false
-    @Published var returnLabel = "return"
-    @Published var showGlobe = true
     @Published var fullAccess = false
-    @Published var listening = false
-    @Published var liveTranscript = ""
     @Published var toast: String?
-    @Published var pasteChip = false
+}
 
-    private var lastShiftTap = Date.distantPast
-    private var lastSpaceTap = Date.distantPast
-    private var refreshWork: DispatchWorkItem?
+final class DictationState: ObservableObject {
+    enum Phase: Equatable { case starting, listening, finishing, error(DictationError) }
+    @Published var phase: Phase = .starting
+    @Published var transcript = ""
+    @Published var level: CGFloat = 0
+    @Published var levels: [CGFloat] = Array(repeating: 0.05, count: 28)
+    @Published var polish = SharedStore.shared.polishDictation { didSet { SharedStore.shared.polishDictation = polish } }
+    @Published var onDevice = false
+
+    func reset() {
+        phase = .starting
+        transcript = ""
+        level = 0
+        levels = Array(repeating: 0.05, count: levels.count)
+    }
+
+    func push(_ l: CGFloat) {
+        level = l
+        var a = levels
+        a.removeFirst()
+        a.append(max(0.05, l))
+        levels = a
+    }
+}
+
+/// Small thread-safe counter used to drop stale background checks.
+final class Generation {
+    private let lock = NSLock()
+    private var value = 0
+    func next() -> Int { lock.lock(); defer { lock.unlock() }; value += 1; return value }
+    func isCurrent(_ v: Int) -> Bool { lock.lock(); defer { lock.unlock() }; return v == value }
+}
+
+final class KeyboardModel: KeyGridDelegate {
+    weak var controller: KeyboardViewController?
+    weak var grid: KeyGridView?
+    let ui = UIState()
+    let dict = DictationState()
+    let store = SharedStore.shared
+    private let mainEngine = GrammarEngine.shared          // main thread (autocorrect)
+    private let bgEngine = GrammarEngine()                  // background queue only (checks)
+    private let bgQueue = DispatchQueue(label: "writewise.checks", qos: .userInitiated)
+    private let gen = Generation()
+    private var pendingCheck: DispatchWorkItem?
+    private let haptic = UIImpactFeedbackGenerator(style: .light)
+
+    private var shift: ShiftState = .on
+    private var page: KBPage = .letters
+    private var lastShiftTap: CFTimeInterval = 0
+    private var lastSpaceTap: CFTimeInterval = 0
     private var lastAutocorrect: (original: String, corrected: String)?
     private var contextSnapshot = ""
     private var dictation: KeyboardDictation?
     private var toastWork: DispatchWorkItem?
-
-    var desiredHeight: CGFloat {
-        (panel == .assistant && promptFocused) ? 322 : 272
-    }
+    // cached settings (read once per appearance, not per keystroke)
+    private var sHaptics = true, sSound = false, sAutocorrect = true, sAutoCap = true, sDoubleSpace = true, sLive = true, sTone = true
 
     private var proxy: UITextDocumentProxy? { controller?.textDocumentProxy }
 
-    // MARK: Environment
+    // MARK: Lifecycle
+
+    func willAppear() {
+        sHaptics = store.haptics
+        sSound = store.sound
+        sAutocorrect = store.autocorrect
+        sAutoCap = store.autoCapitalize
+        sDoubleSpace = store.doubleSpacePeriod
+        sLive = store.liveChecks
+        sTone = store.showTone
+        haptic.prepare()
+        refreshEnvironment()
+        scheduleCheck(delay: 0.05)
+    }
 
     func refreshEnvironment() {
         guard let c = controller else { return }
-        fullAccess = c.hasFullAccess
-        showGlobe = c.needsInputModeSwitchKey
-        isDark = c.textDocumentProxy.keyboardAppearance == .dark || c.traitCollection.userInterfaceStyle == .dark
+        let dark = c.textDocumentProxy.keyboardAppearance == .dark || c.traitCollection.userInterfaceStyle == .dark
+        if ui.isDark != dark { ui.isDark = dark }
+        if ui.fullAccess != c.hasFullAccess { ui.fullAccess = c.hasFullAccess }
+        grid?.apply(theme: KeyTheme(dark: dark))
+        var title = "return"
         switch c.textDocumentProxy.returnKeyType ?? .default {
-        case .go: returnLabel = "go"
-        case .google, .search, .yahoo: returnLabel = "search"
-        case .join: returnLabel = "join"
-        case .next: returnLabel = "next"
-        case .route: returnLabel = "route"
-        case .send: returnLabel = "send"
-        case .done: returnLabel = "done"
-        case .continue: returnLabel = "continue"
-        default: returnLabel = "return"
+        case .go: title = "go"
+        case .google, .search, .yahoo: title = "search"
+        case .join: title = "join"
+        case .next: title = "next"
+        case .route: title = "route"
+        case .send: title = "send"
+        case .done: title = "done"
+        case .continue: title = "continue"
+        default: title = "return"
         }
+        if ui.promptFocused { title = "write" }
+        grid?.configure(showGlobe: c.needsInputModeSwitchKey, returnTitle: title, returnAccent: title != "return")
         updateAutoShift()
     }
 
-    func crashGuardCheck() {
-        if store.micAttemptInProgress {
-            store.micAttemptInProgress = false
-            store.micCrashed = true
-        }
-    }
+    // MARK: Feedback
 
-    func feedback() {
-        if store.haptics { UIImpactFeedbackGenerator(style: .light).impactOccurred() }
-        if store.sound { controller?.playClick() }
+    func gridFeedback() {
+        if sHaptics {
+            haptic.impactOccurred()
+            haptic.prepare()
+        }
+        if sSound { UIDevice.current.playInputClick() }
     }
 
     func showToast(_ t: String, seconds: Double = 2.5) {
-        toast = t
+        ui.toast = t
         toastWork?.cancel()
-        let w = DispatchWorkItem { [weak self] in self?.toast = nil }
+        let w = DispatchWorkItem { [weak self] in self?.ui.toast = nil }
         toastWork = w
         DispatchQueue.main.asyncAfter(deadline: .now() + seconds, execute: w)
     }
 
-    // MARK: Typing
+    // MARK: Grid delegate (hot path, keep it cheap)
 
-    func type(_ s: String) {
-        if promptFocused {
-            prompt += s
-            if shift == .on { shift = .off }
-            updateAutoShift()
+    func gridInsert(_ s: String) {
+        if ui.promptFocused {
+            ui.prompt += s
+            if shift == .on { setShift(.off) }
             return
         }
         guard let p = proxy else { return }
-        let isBoundary = s == " " || s == "\n" || ".,!?;:".contains(s)
-        if isBoundary && store.autocorrect {
-            applyAutocorrectBeforeBoundary()
+        let isBoundary = s == " " || s == "\n" || (s.count == 1 && ".,!?;:".contains(s))
+        if isBoundary && sAutocorrect {
+            applyAutocorrectBeforeBoundary(p)
         } else if !isBoundary {
             lastAutocorrect = nil
         }
         p.insertText(s)
-        if shift == .on { shift = .off }
-        if page != .letters && (s == " " || s == "'") { page = .letters }
-        updateAutoShift()
-        scheduleRefresh()
+        if shift == .on { setShift(.off) }
+        if page != .letters && (s == " " || s == "'") { setPage(.letters) }
+        if isBoundary { updateAutoShift() }
+        scheduleCheck()
     }
 
-    func tapKey(_ s: String) {
-        feedback()
-        type(s)
+    func gridReplaceLast(with s: String) {
+        if ui.promptFocused {
+            if !ui.prompt.isEmpty { ui.prompt.removeLast() }
+            ui.prompt += s
+            return
+        }
+        proxy?.deleteBackward()
+        proxy?.insertText(s)
+        scheduleCheck()
     }
 
-    func space() {
-        feedback()
-        let now = Date()
-        if !promptFocused, store.doubleSpacePeriod, now.timeIntervalSince(lastSpaceTap) < 0.45,
-           let p = proxy, let before = p.documentContextBeforeInput, before.hasSuffix(" "), before.count >= 2,
+    func gridSpace() {
+        let now = CACurrentMediaTime()
+        if !ui.promptFocused, sDoubleSpace, now - lastSpaceTap < 0.45, let p = proxy,
+           let before = p.documentContextBeforeInput, before.hasSuffix(" "), before.count >= 2,
            let prev = before.dropLast().last, prev.isLetter || prev.isNumber {
             p.deleteBackward()
             p.insertText(". ")
-            lastSpaceTap = .distantPast
+            lastSpaceTap = 0
             lastAutocorrect = nil
             updateAutoShift()
-            scheduleRefresh()
+            scheduleCheck()
             return
         }
         lastSpaceTap = now
-        type(" ")
+        gridInsert(" ")
     }
 
-    private func applyAutocorrectBeforeBoundary() {
-        guard let p = proxy, let before = p.documentContextBeforeInput else { return }
+    private func applyAutocorrectBeforeBoundary(_ p: UITextDocumentProxy) {
+        guard let before = p.documentContextBeforeInput else { return }
         let word = GrammarEngine.trailingWord(before)
         guard !word.isEmpty else { return }
-        if let fix = engine.autocorrection(for: word), fix != word {
+        if let fix = mainEngine.autocorrection(for: word), fix != word {
             for _ in 0..<word.count { p.deleteBackward() }
             p.insertText(fix)
             lastAutocorrect = (word, fix)
@@ -147,10 +202,9 @@ final class KeyboardModel: ObservableObject {
         }
     }
 
-    func backspace() {
-        if promptFocused {
-            if !prompt.isEmpty { prompt.removeLast() }
-            updateAutoShift()
+    func gridDelete() {
+        if ui.promptFocused {
+            if !ui.prompt.isEmpty { ui.prompt.removeLast() }
             return
         }
         guard let p = proxy else { return }
@@ -159,95 +213,142 @@ final class KeyboardModel: ObservableObject {
             for _ in 0..<(ac.corrected.count + 1) { p.deleteBackward() }
             p.insertText(ac.original)
             lastAutocorrect = nil
-            scheduleRefresh()
+            scheduleCheck()
             return
         }
         lastAutocorrect = nil
         p.deleteBackward()
         updateAutoShift()
-        scheduleRefresh()
+        scheduleCheck()
     }
 
-    func tapShift() {
-        feedback()
-        let now = Date()
-        if now.timeIntervalSince(lastShiftTap) < 0.35 {
-            shift = .locked
+    func gridDeleteWord() {
+        if ui.promptFocused {
+            var s = ui.prompt
+            while let l = s.last, l.isWhitespace { s.removeLast() }
+            while let l = s.last, !l.isWhitespace { s.removeLast() }
+            ui.prompt = s
+            return
+        }
+        guard let p = proxy else { return }
+        lastAutocorrect = nil
+        let before = p.documentContextBeforeInput ?? ""
+        if before.isEmpty { p.deleteBackward(); return }
+        var count = 0
+        var chars = Array(before)
+        while let l = chars.last, l.isWhitespace { chars.removeLast(); count += 1 }
+        if let l = chars.last, !(l.isLetter || l.isNumber) {
+            count += 1
         } else {
-            shift = shift == .off ? .on : .off
+            while let l = chars.last, l.isLetter || l.isNumber || l == "'" || l == "’" { chars.removeLast(); count += 1 }
+        }
+        for _ in 0..<max(1, count) { p.deleteBackward() }
+        updateAutoShift()
+        scheduleCheck()
+    }
+
+    func gridReturn() {
+        if ui.promptFocused {
+            let p = ui.prompt.trimmingCharacters(in: .whitespacesAndNewlines)
+            setPromptFocused(false)
+            if !p.isEmpty { run(.compose) }
+            return
+        }
+        gridInsert("\n")
+    }
+
+    func gridShift() {
+        let now = CACurrentMediaTime()
+        if now - lastShiftTap < 0.32 {
+            setShift(.locked)
+        } else {
+            setShift(shift == .off ? .on : .off)
         }
         lastShiftTap = now
     }
 
-    func togglePage() {
-        feedback()
-        page = page == .letters ? .numbers : .letters
+    func gridPageToggle() { setPage(page == .letters ? .numbers : .letters) }
+    func gridSymbolsToggle() { setPage(page == .symbols ? .numbers : .symbols) }
+    func gridGlobe() { controller?.advanceToNextInputMode() }
+
+    func gridMoveCursor(_ offset: Int) {
+        guard !ui.promptFocused else { return }
+        proxy?.adjustTextPosition(byCharacterOffset: offset)
+        lastAutocorrect = nil
+        scheduleCheck()
     }
 
-    func toggleSymbols() {
-        feedback()
-        page = page == .symbols ? .numbers : .symbols
+    private func setShift(_ s: ShiftState) {
+        shift = s
+        grid?.configure(shift: s)
     }
 
-    func returnKey() {
-        feedback()
-        if promptFocused {
-            let p = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
-            promptFocused = false
-            if !p.isEmpty { run(.compose) }
-            return
-        }
-        type("\n")
-    }
-
-    func nextKeyboard() {
-        controller?.advanceToNextInputMode()
+    private func setPage(_ p: KBPage) {
+        page = p
+        grid?.configure(page: p)
     }
 
     func updateAutoShift() {
         guard shift != .locked else { return }
-        if promptFocused {
-            shift = prompt.isEmpty || prompt.hasSuffix(". ") || prompt.hasSuffix("? ") || prompt.hasSuffix("! ") ? .on : .off
+        if ui.promptFocused {
+            let pr = ui.prompt
+            setShift(pr.isEmpty || pr.hasSuffix(". ") || pr.hasSuffix("? ") || pr.hasSuffix("! ") ? .on : .off)
             return
         }
-        guard store.autoCapitalize, let p = proxy else { shift = .off; return }
-        if let a = p.autocapitalizationType, a == UITextAutocapitalizationType.none { shift = .off; return }
+        guard sAutoCap, let p = proxy else { setShift(.off); return }
+        if let a = p.autocapitalizationType, a == UITextAutocapitalizationType.none { setShift(.off); return }
         let before = p.documentContextBeforeInput ?? ""
-        if before.isEmpty || before.hasSuffix("\n") { shift = .on; return }
-        let trimmed = before.trimmingCharacters(in: .whitespaces)
-        if before.hasSuffix(" "), let last = trimmed.last, ".!?".contains(last) { shift = .on } else { shift = .off }
-    }
-
-    // MARK: Checking
-
-    func scheduleRefresh() {
-        refreshWork?.cancel()
-        let w = DispatchWorkItem { [weak self] in self?.refresh() }
-        refreshWork = w
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.18, execute: w)
-    }
-
-    func refresh() {
-        guard let p = proxy else { return }
-        let before = String((p.documentContextBeforeInput ?? "").suffix(800))
-        contextSnapshot = before
-        if store.liveChecks {
-            issues = engine.check(before, ignoreTrailingWord: true, endPunctuation: before.hasSuffix("\n"))
+        if before.isEmpty || before.hasSuffix("\n") { setShift(.on); return }
+        if before.hasSuffix(" "), let last = before.trimmingCharacters(in: .whitespaces).last, ".!?".contains(last) {
+            setShift(.on)
         } else {
-            issues = []
+            setShift(.off)
         }
-        predictions = engine.predictions(context: before)
-        if issues.isEmpty && panel == .issues { /* keep panel open to show "all good" */ }
-        updateAutoShift()
     }
+
+    // MARK: Background checks (debounced 150 ms, stale work dropped)
+
+    func scheduleCheck(delay: Double = 0.15) {
+        pendingCheck?.cancel()
+        let token = gen.next()
+        let w = DispatchWorkItem { [weak self] in self?.runCheck(token) }
+        pendingCheck = w
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: w)
+    }
+
+    private func runCheck(_ token: Int) {
+        guard gen.isCurrent(token), let p = proxy else { return }
+        let before = String((p.documentContextBeforeInput ?? "").suffix(800))
+        let live = sLive, toneOn = sTone
+        let engine = bgEngine
+        let g = gen
+        bgQueue.async { [weak self] in
+            guard g.isCurrent(token) else { return }
+            let issues = live ? engine.check(before, ignoreTrailingWord: true, endPunctuation: before.hasSuffix("\n")) : []
+            guard g.isCurrent(token) else { return }
+            let preds = engine.predictions(context: before)
+            let tone = toneOn ? ToneDetector.detect(before) : nil
+            DispatchQueue.main.async {
+                guard let self = self, g.isCurrent(token) else { return }
+                self.contextSnapshot = before
+                if self.ui.issues.map(\.id) != issues.map(\.id) {
+                    withAnimation(.spring(response: 0.32, dampingFraction: 0.82)) { self.ui.issues = issues }
+                }
+                if self.ui.predictions != preds { self.ui.predictions = preds }
+                if self.ui.tone != tone { self.ui.tone = tone }
+            }
+        }
+    }
+
+    // MARK: Suggestions
 
     func apply(_ issue: WritingIssue) {
-        feedback()
+        gridFeedback()
         guard let p = proxy else { return }
         let current = String((p.documentContextBeforeInput ?? "").suffix(800))
         let ns = contextSnapshot as NSString
         guard current == contextSnapshot, NSMaxRange(issue.range) <= ns.length, ns.substring(with: issue.range) == issue.original else {
-            refresh()
+            scheduleCheck(delay: 0)
             return
         }
         let tail = ns.substring(from: NSMaxRange(issue.range))
@@ -255,15 +356,26 @@ final class KeyboardModel: ObservableObject {
         for _ in 0..<deleteCount { p.deleteBackward() }
         p.insertText(issue.replacement + tail)
         lastAutocorrect = nil
-        scheduleRefresh()
+        withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) { ui.issues.removeAll { $0.id == issue.id } }
+        scheduleCheck()
     }
 
     func fixAllIssues() {
-        feedback()
-        guard proxy != nil else { return }
-        let fixed = engine.applyAll(issues, to: contextSnapshot)
+        gridFeedback()
+        guard let p = proxy else { return }
+        let current = String((p.documentContextBeforeInput ?? "").suffix(800))
+        guard current == contextSnapshot else { scheduleCheck(delay: 0); return }
+        let fixed = mainEngine.applyAll(ui.issues, to: contextSnapshot)
         replaceTail(old: contextSnapshot, new: fixed)
-        scheduleRefresh()
+        withAnimation { ui.issues = [] }
+        scheduleCheck()
+    }
+
+    func addToDictionary(_ issue: WritingIssue) {
+        store.addWord(issue.original)
+        withAnimation { ui.issues.removeAll { $0.id == issue.id } }
+        showToast("Added “\(issue.original)” to your dictionary")
+        scheduleCheck()
     }
 
     private func replaceTail(old: String, new: String) {
@@ -276,12 +388,13 @@ final class KeyboardModel: ObservableObject {
     }
 
     func choosePrediction(_ raw: String) {
-        feedback()
+        gridFeedback()
         var w = raw
-        if w.hasPrefix("“") && w.hasSuffix("”") { w = String(w.dropFirst().dropLast()) }
-        if promptFocused {
-            let partial = GrammarEngine.trailingWord(prompt)
-            prompt = String(prompt.dropLast(partial.count)) + w + " "
+        var literal = false
+        if w.hasPrefix("“") && w.hasSuffix("”") { w = String(w.dropFirst().dropLast()); literal = true }
+        if ui.promptFocused {
+            let partial = GrammarEngine.trailingWord(ui.prompt)
+            ui.prompt = String(ui.prompt.dropLast(partial.count)) + w + " "
             return
         }
         guard let p = proxy else { return }
@@ -290,45 +403,49 @@ final class KeyboardModel: ObservableObject {
         let isPunct = w.count == 1 && (w.first?.isPunctuation ?? false)
         if isPunct, (p.documentContextBeforeInput ?? "").hasSuffix(" ") { p.deleteBackward() }
         p.insertText(w + " ")
+        if literal { store.addWord(w) }
         lastAutocorrect = nil
         updateAutoShift()
-        scheduleRefresh()
+        scheduleCheck()
     }
 
-    func learnTrailingWord() {
-        guard let p = proxy else { return }
-        let w = GrammarEngine.trailingWord((p.documentContextBeforeInput ?? "").trimmingCharacters(in: .whitespaces))
-        guard !w.isEmpty else { return }
-        store.addWord(w)
-        showToast("Added “\(w)” to your dictionary")
-        scheduleRefresh()
+    // MARK: Panels
+
+    func setPromptFocused(_ on: Bool) {
+        ui.promptFocused = on
+        controller?.layoutForState()
+        refreshEnvironment()
     }
 
-    // MARK: Panels / AI
+    func setPanel(_ p: KBPanel) {
+        if p != .assistant && ui.promptFocused { ui.promptFocused = false }
+        ui.panel = p
+        controller?.layoutForState()
+        refreshEnvironment()
+    }
 
     func toggleIssues() {
-        feedback()
-        refresh()
-        panel = panel == .issues ? .none : .issues
-        promptFocused = false
+        gridFeedback()
+        scheduleCheck(delay: 0)
+        setPanel(ui.panel == .issues ? .none : .issues)
     }
 
     func openAssistant(_ t: AssistantTab) {
-        feedback()
-        if panel == .assistant && tab == t {
-            closePanel()
-            return
-        }
-        tab = t
-        errorText = nil
-        panel = .assistant
+        gridFeedback()
+        if ui.panel == .assistant && ui.tab == t { setPanel(.none); return }
+        if ui.panel == .dictation { cancelDictation() }
+        ui.tab = t
+        ui.errorText = nil
+        setPanel(.assistant)
     }
 
     func closePanel() {
-        promptFocused = false
-        panel = .none
-        scheduleRefresh()
+        if ui.panel == .dictation { cancelDictation(); return }
+        setPanel(.none)
+        scheduleCheck()
     }
+
+    // MARK: AI
 
     func targetText(for action: WriteAction) -> String {
         guard let p = proxy else { return "" }
@@ -342,61 +459,61 @@ final class KeyboardModel: ObservableObject {
     }
 
     func run(_ action: WriteAction) {
-        feedback()
-        lastAction = action
+        gridFeedback()
+        if ui.panel != .assistant { ui.tab = WriteAction.toneSet.contains(action) ? .rewrite : .ai; setPanel(.assistant) }
+        ui.lastAction = action
         let text = targetText(for: action).trimmingCharacters(in: .whitespacesAndNewlines)
         if action.needsText && text.isEmpty {
-            errorText = action == .reply
+            ui.errorText = action == .reply
                 ? "Copy the message you got (or type it), then tap Write a reply."
                 : "Type or select some text first."
             return
         }
-        if action == .compose && prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            errorText = "Type what you want written in the prompt box."
-            promptFocused = true
+        if action == .compose && ui.prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            ui.errorText = "Type what you want written in the prompt box."
+            setPromptFocused(true)
             return
         }
-        busy = true
-        errorText = nil
-        result = nil
-        promptFocused = false
-        let promptText = prompt
+        ui.busy = true
+        ui.errorText = nil
+        ui.result = nil
+        if ui.promptFocused { setPromptFocused(false) }
+        let promptText = ui.prompt
         let allow = controller?.hasFullAccess ?? false
-        Task { [weak self] in
+        let state = ui
+        Task {
             do {
                 let out = try await AIService.run(action, text: text, prompt: promptText, allowNetwork: allow)
                 await MainActor.run {
-                    self?.result = out.text
-                    self?.resultEngine = out.engine
-                    self?.busy = false
+                    withAnimation(.spring(response: 0.35, dampingFraction: 0.85)) {
+                        state.result = out.text
+                        state.resultEngine = out.engine
+                        state.busy = false
+                    }
                 }
             } catch {
                 let msg = error.localizedDescription
                 await MainActor.run {
-                    self?.errorText = msg
-                    self?.busy = false
+                    state.errorText = msg
+                    state.busy = false
                 }
             }
         }
     }
 
-    func retry() {
-        if let a = lastAction { run(a) }
-    }
+    func retry() { if let a = ui.lastAction { run(a) } }
 
     func insertResult() {
-        feedback()
-        guard let r = result, let p = proxy else { return }
-        var s = r
-        if let last = (p.documentContextBeforeInput ?? "").last, !last.isWhitespace { s = " " + s }
-        p.insertText(s)
-        result = nil
-        closePanel()
+        gridFeedback()
+        guard let r = ui.result else { return }
+        insertSmart(r)
+        ui.result = nil
+        setPanel(.none)
     }
 
     func replaceWithResult() {
-        feedback()
-        guard let r = result, let p = proxy else { return }
+        gridFeedback()
+        guard let r = ui.result, let p = proxy else { return }
         if let sel = p.selectedText, !sel.isEmpty {
             p.insertText(r)
         } else {
@@ -407,54 +524,9 @@ final class KeyboardModel: ObservableObject {
             for _ in 0..<total { p.deleteBackward() }
             p.insertText(r)
         }
-        result = nil
-        closePanel()
-    }
-
-    // MARK: Voice
-
-    func micTapped() {
-        feedback()
-        if listening {
-            dictation?.stop()
-            return
-        }
-        let full = controller?.hasFullAccess ?? false
-        if full && store.inKeyboardMic && !store.micCrashed {
-            let d = KeyboardDictation()
-            dictation = d
-            liveTranscript = ""
-            listening = true
-            d.onPartial = { [weak self] t in self?.liveTranscript = t }
-            d.onFinish = { [weak self] t in
-                guard let self = self else { return }
-                self.listening = false
-                self.dictation = nil
-                let clean = t.trimmingCharacters(in: .whitespacesAndNewlines)
-                if clean.isEmpty {
-                    self.showToast("Didn't hear anything. Opening WriteWise to dictate…")
-                    self.openAppForDictation()
-                } else {
-                    self.insertSmart(clean)
-                }
-            }
-            d.onFail = { [weak self] _ in
-                guard let self = self else { return }
-                self.listening = false
-                self.dictation = nil
-                self.openAppForDictation()
-            }
-            d.start()
-        } else {
-            openAppForDictation()
-        }
-    }
-
-    func openAppForDictation() {
-        store.awaitingDictationAt = Date()
-        if let url = URL(string: "writewise://dictate") { controller?.openContainer(url) }
-        showToast("Opening WriteWise… if nothing happens, open the app and tap Dictate.", seconds: 4)
-        if !store.isShared { pasteChip = true }
+        ui.result = nil
+        setPanel(.none)
+        scheduleCheck()
     }
 
     func insertSmart(_ text: String) {
@@ -462,30 +534,76 @@ final class KeyboardModel: ObservableObject {
         var s = text
         if let last = (p.documentContextBeforeInput ?? "").last, !last.isWhitespace { s = " " + s }
         p.insertText(s)
-        scheduleRefresh()
+        updateAutoShift()
+        scheduleCheck()
+    }
+
+    // MARK: Voice typing (inside the keyboard)
+
+    func micTapped() {
+        gridFeedback()
+        if ui.panel == .dictation {
+            if case .error = dict.phase { closePanel() } else { finishDictation() }
+            return
+        }
+        startDictation()
+    }
+
+    func startDictation() {
+        dictation?.cancel()
+        dict.reset()
+        setPanel(.dictation)
+        guard controller?.hasFullAccess == true else {
+            dict.phase = .error(.needsFullAccess)
+            return
+        }
+        let d = KeyboardDictation()
+        dictation = d
+        let state = dict
+        d.onStarted = { onDevice in
+            state.onDevice = onDevice
+            withAnimation(.easeOut(duration: 0.2)) { state.phase = .listening }
+        }
+        d.onText = { t in state.transcript = t }
+        d.onLevel = { l in state.push(l) }
+        d.onError = { [weak self] e in
+            state.phase = .error(e)
+            self?.dictation = nil
+        }
+        d.start()
+    }
+
+    func finishDictation() {
+        guard let d = dictation else { closePanel(); return }
+        dict.phase = .finishing
+        let polish = dict.polish
+        d.stop { [weak self] text in
+            guard let self = self else { return }
+            self.dictation = nil
+            let clean = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !clean.isEmpty {
+                self.insertSmart(polish ? RewriteEngine.polishDictation(clean) : clean)
+            }
+            self.setPanel(.none)
+        }
+    }
+
+    func cancelDictation() {
+        dictation?.cancel()
+        dictation = nil
+        dict.reset()
+        setPanel(.none)
+    }
+
+    /// Hidden fallback: only offered inside the mic error message.
+    func openApp(_ path: String) {
+        if let url = URL(string: "writewise://\(path)") { controller?.openContainer(url) }
     }
 
     func checkPendingDictation() {
         if let t = store.takePendingDictation() {
             insertSmart(t)
-            store.awaitingDictationAt = nil
-            pasteChip = false
-            showToast("Dictation inserted")
-            return
+            showToast("Inserted text from WriteWise")
         }
-        if let since = store.awaitingDictationAt, Date().timeIntervalSince(since) < 900, !store.isShared {
-            pasteChip = true
-        }
-    }
-
-    func pasteDictation() {
-        feedback()
-        pasteChip = false
-        store.awaitingDictationAt = nil
-        guard controller?.hasFullAccess == true else {
-            showToast("Long-press the text box and tap Paste (or turn on Full Access).", seconds: 4)
-            return
-        }
-        if let s = UIPasteboard.general.string, !s.isEmpty { insertSmart(s) } else { showToast("Clipboard is empty") }
     }
 }
