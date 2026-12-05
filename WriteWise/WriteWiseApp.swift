@@ -205,7 +205,17 @@ final class SettingsModel: ObservableObject {
     @Published var replyStyles: [String] { didSet { s.replyStyleIDs = replyStyles } }
     @Published var provider: AIProvider { didSet { s.provider = provider } }
     @Published var baseURL: String { didSet { s.baseURL = baseURL } }
-    @Published var apiKey: String { didSet { s.apiKey = apiKey } }
+    @Published var apiKey: String {
+        didSet {
+            s.apiKey = apiKey
+            // Show the Groq URL in the form as soon as a key is pasted.
+            if !apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+               baseURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                baseURL = s.baseURL
+                if model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { model = s.model }
+            }
+        }
+    }
     @Published var model: String { didSet { s.model = model } }
     @Published var translateLanguage: String { didSet { s.translateLanguage = translateLanguage } }
     @Published var words: [String]
@@ -383,8 +393,8 @@ struct SettingsView: View {
                         TextField("https://api.groq.com/openai/v1", text: $m.baseURL)
                             .keyboardType(.URL).textInputAutocapitalization(.never).autocorrectionDisabled()
                     }
-                    FieldRow(title: "API key", hint: "Leave blank only for Ollama / LM Studio on your computer") {
-                        SecureField("Paste your key", text: $m.apiKey)
+                    FieldRow(title: "Free Groq key", hint: "Paste the key (it starts with gsk_) — this is the recommended free engine") {
+                        SecureField("Paste your Groq key", text: $m.apiKey)
                             .textInputAutocapitalization(.never).autocorrectionDisabled()
                     }
                     FieldRow(title: "Model", hint: models.isEmpty ? "Tap Test connection to load the models your key can use" : "\(models.count) models available") {
@@ -411,7 +421,15 @@ struct SettingsView: View {
                 } header: {
                     Text("AI")
                 } footer: {
-                    Text("On-device by default: Apple Intelligence (iOS 26) runs on your iPhone. Without it, add a free Groq or OpenRouter key, or point to Ollama / LM Studio on your computer. Presets: \(AIPreset.all.map { "\($0.name) — \($0.note)" }.joined(separator: " · ")). Your key is stored only on this iPhone.")
+                    Text("""
+                    How to add the free Groq key (works on any iPhone, no Apple Intelligence needed):
+                    1. On this iPhone, open Safari and go to console.groq.com/keys
+                    2. Sign up or log in (free; use your email)
+                    3. Tap Create API Key, then copy the key (it starts with gsk_)
+                    4. Paste it in the “Free Groq key” field above and tap Test connection
+                    5. If Sparkle or Reply still say to add a key, the keyboard couldn't share settings (common on a free Apple ID). Hold the W badge on the keyboard, then tap Paste key.
+                    Without a key, WriteWise tries a no-key free service when it can, but that service is often busy. Offline mode only fixes spelling; it will not invent a reply. Your key is stored only on this iPhone. Other presets: \(AIPreset.all.map { "\($0.name) — \($0.note)" }.joined(separator: " · ")).
+                    """)
                 }
 
                 Section {
