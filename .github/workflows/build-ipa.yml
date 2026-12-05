@@ -56,6 +56,7 @@ jobs:
             -configuration Release \
             -destination 'generic/platform=iOS' \
             -archivePath "$RUNNER_TEMP/WriteWise.xcarchive" \
+            -skipPackagePluginValidation -skipMacroValidation \
             CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
             CODE_SIGN_ENTITLEMENTS="" \
             'OTHER_LDFLAGS=$(inherited) '"$FM_LDFLAGS" \
@@ -74,6 +75,10 @@ jobs:
           plutil -p "$APPEX/Info.plist"
           /usr/libexec/PlistBuddy -c "Print :NSExtension:NSExtensionPointIdentifier" "$APPEX/Info.plist" | grep -q com.apple.keyboard-service
           /usr/libexec/PlistBuddy -c "Print :NSExtension:NSExtensionAttributes:RequestsOpenAccess" "$APPEX/Info.plist" | grep -q true
+          if strings "$APPEX/WriteWiseKeyboard" | grep -q "WhisperKit"; then
+            echo "WhisperKit leaked into the keyboard extension"; exit 1
+          fi
+          ls -la "$APP/Frameworks" 2>/dev/null || true
           for BIN in "$APP/WriteWise" "$APPEX/WriteWiseKeyboard"; do
             echo "== $BIN"
             otool -L "$BIN"
