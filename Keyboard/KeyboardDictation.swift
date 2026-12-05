@@ -103,10 +103,55 @@ final class KeyboardDictation {
 
     static func recognizerHints(_ store: SharedStore) -> [String] {
         let mem = store.voiceMemory
+        // words you type most often (learned on this phone)
+        let typed = Personalizer.shared.read { m in
+            m.typed.filter { $0.value >= PersonalModel.learnAfter }.sorted { $0.value > $1.value }.prefix(20).map(\.key)
+        }
         return PidginEnglish.recognizerHints(
             custom: store.voiceCorrections + mem.corrections,
-            personal: store.personalWords + mem.words + mem.frequentPhrases(minCount: 1, limit: 30)
+            personal: store.voiceVocab + store.personalWords + mem.words + typed + mem.frequentPhrases(minCount: 1, limit: 20)
         )
+    }
+
+    // Long dictation: Apple stops a recognition task after about a minute. From 45 s the task is
+    // rolled over at the next pause (so no word is cut), and forced at 57 s.
+    private var rolloverDue = false
+    private var quietSamples = 0
+    private var forceRollover: DispatchWorkItem?
+    // Silence end-pointing: stop by itself after a long silence (saves battery; the text is kept).
+    private var lastVoiceAt: CFTimeInterval = 0
+    private var heardSpeech = false
+    private var silenceTimer: Timer?
+    static let silenceAfterSpeech: CFTimeInterval = 25
+    static let silenceNoSpeech: CFTimeInterval = 15
+
+    private func scheduleRollover() {
+        guard !usingEngine else { return }
+        rolloverTimer?.invalidate()
+        forceRollover?.cancel()
+        rolloverDue = false
+        quietSamples = 0
+        rolloverTimer = Timer.scheduledTimer(withTimeInterval: 45, repeats: false) { [weak self] _ in
+            guard let self = self, !self.stopped, !self.finished else { return }
+            self.rolloverDue = true
+            let w = DispatchWorkItem { [weak self] in self?.rollover() }
+            self.forceRollover = w
+            DispatchQueue.main.asyncAfter(deadline: .now() + 12, execute: w)
+        }
+    }
+
+    private func startSilenceWatch() {
+        silenceTimer?.invalidate()
+        lastVoiceAt = CACurrentMediaTime()
+        silenceTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
+            guard let self = self, !self.stopped, !self.finished else { return }
+            let quiet = CACurrentMediaTime() - self.lastVoiceAt
+            if quiet > (self.heardSpeech ? Self.silenceAfterSpeech : Self.silenceNoSpeech) {
+                self.note("Auto-stop after \(Int(quiet)) s of silence")
+                self.silenceTimer?.invalidate()
+                self.stop { [weak self] text in self?.completionPassthrough(text) }
+            }
+        }
     }
 
     var fullText: String { acc.text }
@@ -239,6 +284,7 @@ final class KeyboardDictation {
         task = rec.recognitionTask(with: req) { [weak self] result, error in
             DispatchQueue.main.async { self?.handleResult(result, error, req) }
         }
+        scheduleRollover()                 // each task gets its own ~1 minute window
     }
 
     // MARK: WebKit capture
@@ -279,8 +325,8 @@ final class KeyboardDictation {
     }
 
     private func started() {
-        rolloverTimer?.invalidate()
-        rolloverTimer = Timer.scheduledTimer(withTimeInterval: 50, repeats: true) { [weak self] _ in self?.rollover() }
+        scheduleRollover()
+        startSilenceWatch()
         onStarted?(recognizer?.supportsOnDeviceRecognition ?? false)
     }
 
@@ -320,6 +366,15 @@ final class KeyboardDictation {
         let frames = data.count / 2
         guard frames > 0 else { return }
         if !receivedAudio { receivedAudio = true; note("Step 7 Audio is arriving") }
+        if rms >= 0.02 { lastVoiceAt = CACurrentMediaTime(); heardSpeech = true }
+        if rolloverDue {
+            if rms < 0.012 {
+                quietSamples += frames
+                if quietSamples >= Int(WebAudioCapture.sampleRate / 4) { rollover() }   // 250 ms pause
+            } else {
+                quietSamples = 0
+            }
+        }
         data.withUnsafeBytes { raw in
             let p = raw.bindMemory(to: Int16.self)
             if samples.count + frames <= maxSamples { samples.append(contentsOf: p) }
@@ -367,7 +422,11 @@ final class KeyboardDictation {
                 let n = Int(buffer.frameLength)
                 for i in stride(from: 0, to: n, by: 2) { sum += ch[i] * ch[i] }
                 let level = CGFloat(min(1, sqrt(sum / Float(max(1, n / 2))) * 14))
-                DispatchQueue.main.async { if !self.receivedAudio { self.receivedAudio = true }; self.onLevel?(level) }
+                DispatchQueue.main.async {
+                    if !self.receivedAudio { self.receivedAudio = true }
+                    if level > 0.28 { self.lastVoiceAt = CACurrentMediaTime(); self.heardSpeech = true }
+                    self.onLevel?(level)
+                }
             }
             e.prepare()
             try e.start()
@@ -411,6 +470,8 @@ final class KeyboardDictation {
     }
 
     private func rollover() {
+        rolloverDue = false
+        forceRollover?.cancel()
         guard !stopped, !finished, !usingEngine else { return }
         let oldTask = task, oldReq = request
         acc.endSegment()
@@ -428,6 +489,9 @@ final class KeyboardDictation {
         completion = done
         rolloverTimer?.invalidate()
         rolloverTimer = nil
+        forceRollover?.cancel()
+        silenceTimer?.invalidate()
+        silenceTimer = nil
         readyTimeout?.cancel()
         capture.stop()
         stopEngine()
@@ -549,6 +613,9 @@ final class KeyboardDictation {
     private func cleanup() {
         rolloverTimer?.invalidate()
         rolloverTimer = nil
+        forceRollover?.cancel()
+        silenceTimer?.invalidate()
+        silenceTimer = nil
         readyTimeout?.cancel()
         capture.onAudio = nil
         capture.onStarted = nil

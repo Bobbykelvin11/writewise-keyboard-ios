@@ -1099,7 +1099,9 @@ struct KeyboardSettingsPanel: View {
                             ForEach(AppTheme.allCases) { Text($0.title).tag($0) }
                         }.pickerStyle(.segmented)
                     }
+                    toggle("Autocorrect (replaces typos when you tap space)", ui.autocorrectOn, { model.setPref(.autocorrection, $0) })
                     toggle("Auto Grammar", ui.autoGrammarOn, model.setAutoGrammar)
+                    toggle("Voice replaces whole field (off: only the dictated part)", ui.voiceReplacesField, model.setVoiceReplacesField)
                     toggle("Mic tap opens the WriteWise Voice tab (instead of recording here)", ui.voiceViaApp, model.setVoiceViaApp)
                     row("Voice Mode") {
                         Picker("", selection: Binding(get: { ui.voiceMode }, set: { model.setVoiceMode($0) })) {

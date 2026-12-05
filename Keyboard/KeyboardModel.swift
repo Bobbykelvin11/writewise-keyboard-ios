@@ -147,6 +147,7 @@ final class UIState: ObservableObject {
     @Published var voiceMode: VoiceMode = .cleanEnglish
     @Published var hasAPIKey = false
     @Published var voiceViaApp = false
+    @Published var voiceReplacesField = true
     @Published var sparkleBusy = false
     /// Shown in the compact strip above the keys after sparkle or Auto Grammar.
     @Published var undoVisible = false
@@ -264,6 +265,7 @@ final class KeyboardModel: KeyGridDelegate, EmojiPanelDelegate {
         if ui.voiceMode != vm { ui.voiceMode = vm }
         if dict.voiceMode != vm { dict.voiceMode = vm }
         if ui.voiceViaApp != store.voiceViaApp { ui.voiceViaApp = store.voiceViaApp }
+        if ui.voiceReplacesField != store.voiceReplacesField { ui.voiceReplacesField = store.voiceReplacesField }
         let hasKey = !store.apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         if ui.hasAPIKey != hasKey { ui.hasAPIKey = hasKey }
         sTheme = store.theme
@@ -2318,12 +2320,15 @@ final class KeyboardModel: KeyGridDelegate, EmojiPanelDelegate {
             let prepared = await self?.prepareTranscript(raw, mode: mode, polish: polish, allowNetwork: allow) ?? raw
             await MainActor.run {
                 guard let self = self else { return }
-                if self.liveWritten.isEmpty {
+                if self.store.voiceReplacesField {
+                    // Default: the cleaned text REPLACES the whole field (old text + raw live words), once.
+                    self.replaceFieldAfterVoice(prepared)
+                } else if self.liveWritten.isEmpty {
                     self.insertSmart(prepared)
                 } else if !self.liveBroken {
                     self.writeLive(prepared)          // processed text replaces the live words in place
                 }
-                if self.liveBroken, !self.liveWritten.isEmpty, let p = self.proxy {
+                if !self.store.voiceReplacesField, self.liveBroken, !self.liveWritten.isEmpty, let p = self.proxy {
                     // Cursor moved: swap the raw words for the cleaned text across the whole field, never append.
                     let field = self.gatherField(moveOnly: true).text
                     let next = FieldWriter.substitute(in: field, raw: self.liveWritten, cleaned: prepared) ?? field
@@ -2340,6 +2345,25 @@ final class KeyboardModel: KeyGridDelegate, EmojiPanelDelegate {
                 self.armVoiceEditWatch()
             }
         }
+    }
+
+    /// Voice ✓: read the whole field (same full-field reader as the AI tools), replace it with the cleaned
+    /// dictation exactly once, and offer Undo back to what was there.
+    func replaceFieldAfterVoice(_ cleaned: String) {
+        guard let p = proxy else { return }
+        let field = gatherField(moveOnly: true).text
+        undoOriginal = field
+        undoSelectionOnly = false
+        let next = VoiceText.finalField(field: field, raw: liveWritten, cleaned: cleaned, replaceWhole: true)
+        FieldWriter.replaceAll(ProxyField(p), with: next)
+        lastOwnEdit = CACurrentMediaTime()
+        presentUndo(label: "Voice", isFixed: false)
+        updateAutoShift()
+    }
+
+    func setVoiceReplacesField(_ on: Bool) {
+        store.voiceReplacesField = on
+        ui.voiceReplacesField = on
     }
 
     /// Frees the hidden web view (and its memory) when the keyboard goes away.
@@ -2533,7 +2557,7 @@ final class KeyboardModel: KeyGridDelegate, EmojiPanelDelegate {
             showToast("Transcribed, but the text didn't reach the keyboard — check Allow Full Access", seconds: 4)
             return
         }
-        insertSmart(t)
+        if store.voiceReplacesField { replaceFieldAfterVoice(t) } else { insertSmart(t) }
         store.updateVoiceMemory { $0.noteUsed(t) }
         lastVoiceInsert = (t, CACurrentMediaTime())
         syncContext()

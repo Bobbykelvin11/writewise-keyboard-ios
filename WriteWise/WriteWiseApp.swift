@@ -198,6 +198,7 @@ final class SettingsModel: ObservableObject {
     @Published var toneSuggestions: Bool { didSet { s.toneSuggestions = toneSuggestions } }
     @Published var polishDictation: Bool { didSet { s.polishDictation = polishDictation } }
     @Published var autoGrammar: Bool { didSet { s.autoGrammar = autoGrammar } }
+    @Published var voiceReplacesField: Bool { didSet { s.voiceReplacesField = voiceReplacesField } }
     @Published var voiceMode: VoiceMode { didSet { s.voiceMode = voiceMode } }
     @Published var voiceCorrections: [VoiceCorrection]
     @Published var voiceMemory: VoiceMemory
@@ -238,6 +239,7 @@ final class SettingsModel: ObservableObject {
         toneSuggestions = s.toneSuggestions
         polishDictation = s.polishDictation
         autoGrammar = s.autoGrammar
+        voiceReplacesField = s.voiceReplacesField
         voiceMode = s.voiceMode
         voiceCorrections = s.voiceCorrections
         voiceMemory = s.voiceMemory
@@ -375,6 +377,7 @@ struct SettingsView: View {
                     Toggle("Tone detector (“Sounds: friendly”)", isOn: $m.showTone)
                     Toggle("Polish voice typing (punctuation & capitals only, never changes your words)", isOn: $m.polishDictation)
                     Toggle("Auto Grammar (fixes a sentence after you end it, or after a short pause)", isOn: $m.autoGrammar)
+                    Toggle("Voice replaces whole field (off: only the dictated part)", isOn: $m.voiceReplacesField)
                     Picker("Voice Mode", selection: $m.voiceMode) {
                         ForEach(VoiceMode.allCases) { Text($0.title).tag($0) }
                     }
