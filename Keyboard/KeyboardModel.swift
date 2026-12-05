@@ -25,10 +25,34 @@ enum ToolPicker: Equatable { case none, tone, translate }
 enum ToolRow: Equatable { case none, tools, tones, languages, synonyms, replyStyles }
 /// One pill in the tool row: the Feature Order tools plus Summarize.
 enum MenuItem: Hashable, Identifiable {
-    case tool(AITool), summarize
-    var id: String { switch self { case .tool(let t): return t.rawValue; case .summarize: return "summarize" } }
-    var title: String { switch self { case .tool(let t): return t.title; case .summarize: return "Summarize" } }
-    var icon: String { switch self { case .tool(let t): return t.icon; case .summarize: return "text.badge.minus" } }
+    case tool(AITool), summarize, write, expand, shorten
+    var id: String {
+        switch self {
+        case .tool(let t): return t.rawValue
+        case .summarize: return "summarize"
+        case .write: return "write"
+        case .expand: return "expand"
+        case .shorten: return "shorten"
+        }
+    }
+    var title: String {
+        switch self {
+        case .tool(let t): return t.title
+        case .summarize: return "Summarize"
+        case .write: return "Write"
+        case .expand: return "Expand"
+        case .shorten: return "Shorten"
+        }
+    }
+    var icon: String {
+        switch self {
+        case .tool(let t): return t.icon
+        case .summarize: return "text.badge.minus"
+        case .write: return "square.and.pencil"
+        case .expand: return "arrow.up.left.and.arrow.down.right"
+        case .shorten: return "arrow.down.right.and.arrow.up.left"
+        }
+    }
 }
 
 struct ReplyCard: Identifiable, Equatable {
@@ -122,6 +146,7 @@ final class UIState: ObservableObject {
     @Published var autoGrammarOn = true
     @Published var voiceMode: VoiceMode = .cleanEnglish
     @Published var hasAPIKey = false
+    @Published var voiceViaApp = true
     @Published var sparkleBusy = false
     /// Shown in the compact strip above the keys after sparkle or Auto Grammar.
     @Published var undoVisible = false
@@ -234,6 +259,7 @@ final class KeyboardModel: KeyGridDelegate, EmojiPanelDelegate {
         sVoiceNigerian = vm == .nigerian
         if ui.voiceMode != vm { ui.voiceMode = vm }
         if dict.voiceMode != vm { dict.voiceMode = vm }
+        if ui.voiceViaApp != store.voiceViaApp { ui.voiceViaApp = store.voiceViaApp }
         let hasKey = !store.apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         if ui.hasAPIKey != hasKey { ui.hasAPIKey = hasKey }
         sTheme = store.theme
@@ -2159,7 +2185,14 @@ final class KeyboardModel: KeyGridDelegate, EmojiPanelDelegate {
             if case .error = dict.phase { closePanel() } else { finishDictation() }
             return
         }
+        // Hex / Wispr-style: keyboards can't run Whisper, so the mic opens WriteWise Voice and the text comes back.
+        if store.voiceViaApp { micHandoff(); return }
         startDictation()
+    }
+
+    func setVoiceViaApp(_ on: Bool) {
+        store.voiceViaApp = on
+        ui.voiceViaApp = on
     }
 
     func startDictation() {
@@ -2329,7 +2362,7 @@ final class KeyboardModel: KeyGridDelegate, EmojiPanelDelegate {
         gridFeedback()
         store.awaitingDictationAt = Date()
         store.awaitingDictationClip = UIPasteboard.general.string
-        showToast("Opening WriteWise to dictate — come back and it will be inserted")
+        showToast("Opening WriteWise Voice — talk, tap stop, then swipe back")
         openApp("dictate")
     }
 
@@ -2346,7 +2379,8 @@ final class KeyboardModel: KeyGridDelegate, EmojiPanelDelegate {
         ui.toolRow = .tools
     }
 
-    var menuItems: [MenuItem] { ui.toolOrder.map { MenuItem.tool($0) } + [.summarize] }
+    /// TypeAI-style row: Write first, then the ordered tools, plus Expand, Shorten and Summarize.
+    var menuItems: [MenuItem] { [.write] + ui.toolOrder.map { MenuItem.tool($0) } + [.expand, .shorten, .summarize] }
 
     func backToTools() { gridFeedback(); ui.toolRow = .tools }
 
@@ -2356,6 +2390,26 @@ final class KeyboardModel: KeyGridDelegate, EmojiPanelDelegate {
             gridFeedback()
             ui.activeTool = nil
             run(.summarize)
+        case .expand:
+            gridFeedback()
+            ui.activeTool = nil
+            run(.lengthen)
+        case .shorten:
+            gridFeedback()
+            ui.activeTool = nil
+            run(.shorten)
+        case .write:
+            gridFeedback()
+            ui.activeTool = nil
+            ui.lastAction = nil
+            ui.errorText = nil
+            ui.result = nil
+            ui.tab = .ai
+            ui.replyMode = false
+            ui.promptTarget = .ai
+            ui.prompt = ""
+            if ui.panel != .assistant { setPanel(.assistant) }
+            setPromptFocused(true)
         case .tool(let t): chooseMenuTool(t)
         }
     }

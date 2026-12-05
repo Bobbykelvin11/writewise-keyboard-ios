@@ -259,6 +259,9 @@ struct ToolRowView: View {
     func isOn(_ m: MenuItem) -> Bool {
         switch m {
         case .summarize: return ui.panel == .assistant && ui.lastAction == .summarize
+        case .expand: return ui.panel == .assistant && ui.lastAction == .lengthen
+        case .shorten: return ui.panel == .assistant && ui.lastAction == .shorten
+        case .write: return ui.panel == .assistant && ui.promptTarget == .ai && ui.tab == .ai && ui.activeTool == nil && ui.lastAction == nil
         case .tool(let t): return (t == .reply && ui.panel == .reply) || (ui.panel == .assistant && ui.activeTool == t)
         }
     }
@@ -1048,6 +1051,7 @@ struct KeyboardSettingsPanel: View {
                         }.pickerStyle(.segmented)
                     }
                     toggle("Auto Grammar", ui.autoGrammarOn, model.setAutoGrammar)
+                    toggle("Mic opens WriteWise Voice (Whisper)", ui.voiceViaApp, model.setVoiceViaApp)
                     row("Voice Mode") {
                         Picker("", selection: Binding(get: { ui.voiceMode }, set: { model.setVoiceMode($0) })) {
                             ForEach(VoiceMode.allCases) { Text($0.title).tag($0) }

@@ -37,6 +37,10 @@ final class KeyboardViewController: UIInputViewController {
         model.grid = grid
         grid.delegate = model
         model.warmUp()                   // word lists, spell engines, regexes: loaded off the main thread now
+        // Back from WriteWise Voice while the keyboard stayed alive: pick up the dictated text.
+        NotificationCenter.default.addObserver(forName: .NSExtensionHostDidBecomeActive, object: nil, queue: .main) { [weak self] _ in
+            self?.model.checkPendingDictation()
+        }
 
         topHost = UIHostingController(rootView: TopBarView(model: model, ui: model.ui, dict: model.dict))
         overlayHost = UIHostingController(rootView: OverlayView(model: model, ui: model.ui, dict: model.dict))
