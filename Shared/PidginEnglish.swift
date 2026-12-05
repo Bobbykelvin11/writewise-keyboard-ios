@@ -6,7 +6,7 @@ enum VoiceMode: String, CaseIterable, Identifiable, Codable {
     var id: String { rawValue }
     var title: String {
         switch self {
-        case .nigerian: return "Nigerian"
+        case .nigerian: return "Keep as said (voice only)"
         case .cleanEnglish: return "Clean English"
         }
     }
@@ -22,13 +22,23 @@ struct VoiceCorrection: Codable, Equatable, Identifiable {
 }
 
 enum PidginEnglish {
-    static let cleanPrompt = "Rewrite this Nigerian English/Pidgin speech as clear, natural standard English; keep meaning. Keep names, numbers and the speaker's intent. Do not add commentary. Output only the rewritten English."
+    static let cleanPrompt = "Rewrite this Nigerian English/Pidgin speech as clear, natural, correct standard English; keep meaning. Keep names, numbers and the speaker's intent. Never output Pidgin or broken English. Do not add commentary. Output only the rewritten English."
+
+    /// Every written output (sparkle, menu tools, Auto Grammar, offline) must be standard English.
+    static let standardEnglishRule = " Always write in clean, correct, standard English with proper grammar, spelling and punctuation. Never write Nigerian Pidgin, slang or broken English, even if the input is written in Pidgin or broken English: understand it, then answer or rewrite it in proper standard English. Do not copy Pidgin words such as dey, wetin, abeg, wahala, sabi, na, una, oya or sef."
+
+    /// Last-line guard for written output: if Pidgin markers slip through, convert them to standard English.
+    static func ensureStandard(_ text: String) -> String {
+        guard looksLikePidgin(text) else { return text }
+        let out = toStandardEnglish(text)
+        return out.isEmpty ? text : out
+    }
 
     /// Words that suggest the text is Pidgin (Auto Grammar should leave these sentences alone).
     static let markers: Set<String> = [
         "dey", "wetin", "abeg", "wahala", "sabi", "una", "oya", "shey", "abi", "sef", "sha",
         "comot", "waka", "japa", "pikin", "kampe", "wahala", "ehen", "ehn", "epp", "dem",
-        "gist", "yarn", "na", "omo"
+        "yarn", "na", "omo"
     ]
 
     static func looksLikePidgin(_ text: String) -> Bool {

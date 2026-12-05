@@ -119,8 +119,8 @@ final class SharedStore {
     var autoGrammar: Bool { get { bool("autoGrammar", true) } set { defaults.set(newValue, forKey: "autoGrammar") } }
     /// Clean English is the default output; recognition still prefers a Nigerian English locale.
     var voiceMode: VoiceMode {
-        get { VoiceMode(rawValue: string("voiceMode", VoiceMode.defaultMode.rawValue)) ?? .cleanEnglish }
-        set { defaults.set(newValue.rawValue, forKey: "voiceMode") }
+        get { VoiceMode(rawValue: string("voiceMode2", VoiceMode.defaultMode.rawValue)) ?? .cleanEnglish }
+        set { defaults.set(newValue.rawValue, forKey: "voiceMode2") }
     }
     /// User-edited "heard → meant" list (Settings > My words).
     var voiceCorrections: [VoiceCorrection] {

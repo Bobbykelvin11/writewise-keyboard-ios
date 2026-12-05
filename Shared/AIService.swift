@@ -73,6 +73,11 @@ enum WriteAction: String, CaseIterable, Identifiable {
 struct AIOutput {
     let text: String
     let engine: String
+    /// All written output is forced to standard English (no Pidgin) on the way out.
+    init(text: String, engine: String) {
+        self.text = PidginEnglish.ensureStandard(text)
+        self.engine = engine
+    }
 }
 
 enum AIError: LocalizedError {
@@ -137,14 +142,9 @@ enum AIService {
         }
     }
 
-    /// Extra system text so models handle Nigerian English / Pidgin and can copy the user's voice.
+    /// Inputs may be Pidgin; outputs are always standard English. No style imitation.
     static func nigerianStyleHint(for text: String) -> String {
-        let s = SharedStore.shared
-        var out = " Understand Nigerian English and Nigerian Pidgin when they appear; keep names and meaning."
-        let ex = s.voiceMemory.styleExamples()
-        if !ex.isEmpty { out += " Examples of how this person speaks: " + ex.prefix(6).joined(separator: " | ") + "." }
-        else if PidginEnglish.looksLikePidgin(text) { out += " The text may include Pidgin words such as dey, wetin, abeg, wahala or sabi." }
-        return out
+        PidginEnglish.standardEnglishRule
     }
 
     static func buildPrompt(_ action: WriteAction, text: String, prompt: String, language: String, long: Bool) -> (String, String) {
@@ -164,7 +164,7 @@ enum AIService {
     }
 
     static func offline(_ action: WriteAction, text: String) -> String? {
-        let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let t = PidginEnglish.ensureStandard(text.trimmingCharacters(in: .whitespacesAndNewlines))
         guard !t.isEmpty else { return nil }
         switch action {
         case .improve: return RewriteEngine.improve(t)
@@ -179,7 +179,8 @@ enum AIService {
         case .reply:
             let r = ReplyCore.blendTemplate(t, styles: ReplyCore.defaultSelection, personalVocab: [], lastMe: nil)
             return r.isEmpty ? nil : r
-        case .compose, .lengthen, .translate: return nil
+        case .lengthen: return RewriteEngine.improve(t)
+        case .compose, .translate: return nil
         }
     }
 
@@ -253,8 +254,7 @@ enum AIService {
         let custom = s.voiceCorrections + s.voiceMemory.corrections
         let mapped = PidginEnglish.toStandardEnglish(raw, custom: custom)
         var system = "You are WriteWise. " + PidginEnglish.cleanPrompt
-        let examples = s.voiceMemory.styleExamples()
-        if !examples.isEmpty { system += " The speaker often says things like: " + examples.joined(separator: " | ") + "." }
+        system += PidginEnglish.standardEnglishRule
         let user = "Speech:\n\"\"\"\n\(mapped)\n\"\"\""
         var candidate: String?
         if (s.provider == .auto || s.provider == .onDevice) && onDeviceAvailable {
@@ -263,8 +263,8 @@ enum AIService {
         if candidate == nil, allowNetwork, s.hasCustomEndpoint, s.provider != .offline {
             candidate = try? await runCustom(system: system, user: user, temperature: 0.3)
         }
-        if let c = candidate.map(clean), !c.isEmpty { return c }
-        return mapped
+        if let c = candidate.map(clean), !c.isEmpty { return PidginEnglish.ensureStandard(c) }
+        return PidginEnglish.ensureStandard(mapped)
     }
 
     // MARK: AI tools (Feature Order) and Write | Reply with Text Preferences
@@ -517,6 +517,6 @@ enum AIService {
             let end = q == "“" ? "”" : q
             if t.hasSuffix(end) { t = String(t.dropFirst(q.count).dropLast(end.count)) }
         }
-        return t.trimmingCharacters(in: .whitespacesAndNewlines)
+        return PidginEnglish.ensureStandard(t.trimmingCharacters(in: .whitespacesAndNewlines))
     }
 }

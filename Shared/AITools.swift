@@ -149,7 +149,7 @@ enum AITask: Equatable {
         }
     }
 
-    static let baseSystem = "You are WriteWise, a writing assistant built into a phone keyboard. Output only the final text: no quotes, no explanations, no preamble, no markdown. Keep names and facts."
+    static let baseSystem = "You are WriteWise, a writing assistant built into a phone keyboard. Output only the final text: no quotes, no explanations, no preamble, no markdown. Keep names and facts." + PidginEnglish.standardEnglishRule
 
     var prompts: (system: String, user: String) {
         let sys = AITask.baseSystem
