@@ -83,3 +83,50 @@ final class StandardEnglishOutputTests: XCTestCase {
         XCTAssertEqual(VoiceMode.defaultMode, .cleanEnglish)
     }
 }
+
+/// Fake host field: text plus a caret, with a limited visible window like iOS.
+final class FakeField: FieldTextProxy {
+    var text: String
+    var caret: Int
+    let window: Int
+    var deletes = 0
+    init(_ t: String, caret: Int? = nil, window: Int = 50) { text = t; self.caret = caret ?? t.count; self.window = window }
+    var beforeText: String? { let s = text.index(text.startIndex, offsetBy: max(0, caret - window)); let e = text.index(text.startIndex, offsetBy: caret); return String(text[s..<e]) }
+    var afterText: String? { let s = text.index(text.startIndex, offsetBy: caret); let e = text.index(text.startIndex, offsetBy: min(text.count, caret + window)); return String(text[s..<e]) }
+    func moveCaret(by n: Int) { caret = max(0, min(text.count, caret + n)) }
+    func deleteOne() { guard caret > 0 else { return }; let i = text.index(text.startIndex, offsetBy: caret - 1); text.remove(at: i); caret -= 1; deletes += 1 }
+    func insert(_ t: String) { let i = text.index(text.startIndex, offsetBy: caret); text.insert(contentsOf: t, at: i); caret += t.count }
+}
+
+final class FieldReplaceTests: XCTestCase {
+    func testReplaceNeverKeepsOriginal() {
+        let original = String(repeating: "i dont no wat u mean bro. ", count: 20)
+        let f = FakeField(original, caret: 37)          // caret in the middle, long text beyond the window
+        FieldWriter.replaceAll(f, with: "I don't know what you mean.")
+        XCTAssertEqual(f.text, "I don't know what you mean.")
+        XCTAssertFalse(f.text.contains("bro"))
+    }
+
+    func testEmptyFieldAndCap() {
+        let f = FakeField("")
+        FieldWriter.replaceAll(f, with: "Hello.")
+        XCTAssertEqual(f.text, "Hello.")
+        let g = FakeField(String(repeating: "a", count: 500))
+        XCTAssertFalse(FieldWriter.clearAll(g, cap: 100))
+        XCTAssertLessThanOrEqual(g.deletes, 100)
+    }
+
+    func testUndoRestoresOriginal() {
+        let original = "abeg send am now"
+        let f = FakeField(original, caret: 4)
+        FieldWriter.replaceAll(f, with: "Please send it now.")
+        FieldWriter.replaceAll(f, with: original)       // Undo path writes the saved original back
+        XCTAssertEqual(f.text, original)
+    }
+
+    func testVoiceCleanupSubstitutesNotAppends() {
+        let field = "Hi Tunde. I dey come now now"
+        let out = FieldWriter.substitute(in: field, raw: "I dey come now now", cleaned: "I'm coming right away.")
+        XCTAssertEqual(out, "Hi Tunde. I'm coming right away.")
+    }
+}

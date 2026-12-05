@@ -1650,7 +1650,7 @@ final class KeyboardModel: KeyGridDelegate, EmojiPanelDelegate {
     func insertResult() {
         gridFeedback()
         guard let r = ui.result else { return }
-        insertSmart(r)
+        replaceField(with: r)
         ui.result = nil
         setPanel(.none)
     }
@@ -1669,8 +1669,14 @@ final class KeyboardModel: KeyGridDelegate, EmojiPanelDelegate {
 
     /// Replace the selection, or as much of the field as the host will let us walk, with `text`.
     /// Keyboards only see a limited window of text, so a very long field may not be fully replaced.
+    /// Menu tool Apply: always replaces (selection, or the whole field) and offers Undo to the original.
     func replaceField(with text: String) {
-        replaceField(with: text, selectionOnly: (proxy?.selectedText?.isEmpty == false))
+        let g = gatherField()
+        undoOriginal = g.text
+        undoSelectionOnly = g.selected
+        replaceField(with: text, selectionOnly: g.selected)
+        lastOwnEdit = CACurrentMediaTime()
+        presentUndo(label: "Applied", isFixed: false)
     }
 
     func replaceField(with text: String, selectionOnly: Bool) {
@@ -1678,9 +1684,7 @@ final class KeyboardModel: KeyGridDelegate, EmojiPanelDelegate {
         if selectionOnly, let sel = p.selectedText, !sel.isEmpty {
             p.insertText(text)
         } else {
-            _ = gatherField(moveOnly: false)
-            eraseFieldFromEnd(p)
-            if !text.isEmpty { p.insertText(text) }
+            FieldWriter.replaceAll(ProxyField(p), with: text)
         }
         updateAutoShift()
         syncContext()
@@ -1938,7 +1942,7 @@ final class KeyboardModel: KeyGridDelegate, EmojiPanelDelegate {
     private func insertReplyText(_ text: String) {
         gridFeedback()
         guard !text.isEmpty else { return }
-        insertSmart(text)
+        replaceField(with: text)
         store.remember("me", text)
         ui.convoCount = store.conversation.count
         setPanel(.none)
@@ -2222,11 +2226,17 @@ final class KeyboardModel: KeyGridDelegate, EmojiPanelDelegate {
             let prepared = await self?.prepareTranscript(raw, mode: mode, polish: polish, allowNetwork: allow) ?? raw
             await MainActor.run {
                 guard let self = self else { return }
-                if self.liveBroken || self.liveWritten.isEmpty {
+                if self.liveWritten.isEmpty {
                     self.insertSmart(prepared)
-                } else {
+                } else if !self.liveBroken {
                     self.writeLive(prepared)          // processed text replaces the live words in place
-                    if self.liveBroken { self.insertSmart(prepared) }
+                }
+                if self.liveBroken, !self.liveWritten.isEmpty, let p = self.proxy {
+                    // Cursor moved: swap the raw words for the cleaned text across the whole field, never append.
+                    let field = self.gatherField(moveOnly: true).text
+                    let next = FieldWriter.substitute(in: field, raw: self.liveWritten, cleaned: prepared) ?? field
+                    FieldWriter.replaceAll(ProxyField(p), with: next)
+                    self.lastOwnEdit = CACurrentMediaTime()
                 }
                 self.store.updateVoiceMemory { $0.noteUsed(prepared) }
                 self.lastVoiceInsert = (prepared, CACurrentMediaTime())
@@ -2399,7 +2409,7 @@ final class KeyboardModel: KeyGridDelegate, EmojiPanelDelegate {
     func insertSummary() {
         gridFeedback()
         guard !ui.summaryText.isEmpty else { return }
-        insertSmart(ui.summaryText)
+        replaceField(with: ui.summaryText)
         setPanel(.none)
     }
 
@@ -2625,13 +2635,18 @@ final class KeyboardModel: KeyGridDelegate, EmojiPanelDelegate {
         if ui.panel == .reply {
             let t = ui.replyText.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !t.isEmpty else { return }
-            if ui.sourceKind.isInField { replaceField(with: t) } else { insertSmart(t) }
+            replaceField(with: t)
             setPanel(.none)
             return
         }
         if let r = ui.result, !r.isEmpty {
-            if ui.activeTool == .continueText || ui.activeTool == .askAI {
-                insertSmart(r)
+            if ui.activeTool == .continueText {
+                let field = gatherField(moveOnly: true).text.trimmingCharacters(in: .whitespacesAndNewlines)
+                replaceField(with: field.isEmpty ? r : field + " " + r)
+                ui.result = nil
+                setPanel(.none)
+            } else if ui.activeTool == .askAI {
+                replaceField(with: r)
                 ui.result = nil
                 setPanel(.none)
             } else {
@@ -2758,4 +2773,16 @@ final class KeyboardModel: KeyGridDelegate, EmojiPanelDelegate {
         undoOriginal = nil
         presentUndo(label: "Fixed", isFixed: true)
     }
+}
+
+
+/// UITextDocumentProxy adapter for FieldWriter.
+final class ProxyField: FieldTextProxy {
+    let p: UITextDocumentProxy
+    init(_ p: UITextDocumentProxy) { self.p = p }
+    var beforeText: String? { p.documentContextBeforeInput }
+    var afterText: String? { p.documentContextAfterInput }
+    func moveCaret(by utf16Offset: Int) { p.adjustTextPosition(byCharacterOffset: utf16Offset) }
+    func deleteOne() { p.deleteBackward() }
+    func insert(_ text: String) { p.insertText(text) }
 }
