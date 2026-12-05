@@ -30,6 +30,8 @@ struct WriteWiseApp: App {
                         router.showDiagnostics = true
                     } else if url.host == "ai" {
                         router.tab = 2
+                    } else if url.host == "chat" {
+                        router.tab = 1
                     }
                 }
         }
@@ -56,9 +58,9 @@ struct RootView: View {
     var body: some View {
         TabView(selection: $router.tab) {
             SetupView().tabItem { Label("Setup", systemImage: "keyboard") }.tag(0)
-            CheckerView().tabItem { Label("Write", systemImage: "checkmark.seal") }.tag(1)
+            ChatView().tabItem { Label("AI Chat", systemImage: "bubble.left.and.bubble.right.fill") }.tag(1)
             AIWriteView().tabItem { Label("AI Write", systemImage: "sparkles") }.tag(2)
-            DictationView().tabItem { Label("Dictate", systemImage: "mic.fill") }.tag(3)
+            VoiceStudioView().tabItem { Label("Voice", systemImage: "mic.fill") }.tag(3)
             SettingsView().tabItem { Label("Settings", systemImage: "gearshape") }.tag(4)
         }
         .onAppear {
