@@ -456,15 +456,19 @@ enum PidginEnglish {
 
     /// Combine Pidgin hints, the user's My words (the "from" side), and personal dictionary words.
     static func recognizerHints(custom: [VoiceCorrection], personal: [String]) -> [String] {
+        // Apple works best with up to ~100 hints: your own words first (up to 60), then the Pidgin list.
         var seen = Set<String>()
         var out: [String] = []
-        for w in contextualStrings + custom.map(\.from) + personal {
-            let t = w.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !t.isEmpty else { continue }
-            let k = t.lowercased()
-            if seen.insert(k).inserted { out.append(t) }
+        func add(_ list: [String], upTo limit: Int) {
+            for w in list where out.count < limit {
+                let t = w.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !t.isEmpty, t.count <= 40 else { continue }
+                if seen.insert(t.lowercased()).inserted { out.append(t) }
+            }
         }
-        return Array(out.prefix(180))
+        add(custom.map(\.from) + personal, upTo: 60)
+        add(contextualStrings, upTo: 100)
+        return out
     }
 
     static func apply(_ text: String, pairs: [(String, String)]) -> String {

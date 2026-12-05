@@ -307,6 +307,13 @@ final class SharedStore {
         get { defaults.stringArray(forKey: "personalWords") ?? [] }
         set { defaults.set(newValue, forKey: "personalWords"); reloadPersonalWords() }
     }
+    /// ✓ after dictation replaces the whole field with the cleaned text (default on); off = only the dictated part.
+    var voiceReplacesField: Bool { get { bool("voiceReplacesField", true) } set { defaults.set(newValue, forKey: "voiceReplacesField") } }
+    /// The Voice tab's custom word list (names, terms): recognizer hints, exact casing, never autocorrected.
+    var voiceVocab: [String] {
+        get { defaults.stringArray(forKey: "voiceVocab") ?? [] }
+        set { defaults.set(newValue, forKey: "voiceVocab"); reloadPersonalWords() }
+    }
     /// Lowercased personal words, cached (the spell checks ask on every word, from background queues).
     private let personalLock = NSLock()
     private var personalCache: Set<String>?
@@ -330,7 +337,11 @@ final class SharedStore {
         let l = w.lowercased()
         personalLock.lock()
         defer { personalLock.unlock() }
-        if personalCache == nil { personalCache = Set(personalWords.map { $0.lowercased() }) }
+        if personalCache == nil {
+            var set = Set(personalWords.map { $0.lowercased() })
+            for v in voiceVocab { for w in v.split(separator: " ") { set.insert(w.lowercased()) } }
+            personalCache = set
+        }
         return personalCache?.contains(l) ?? false
     }
 
