@@ -211,11 +211,23 @@ struct ActionStrip: View {
                 Text(e.message).font(.system(size: 12, weight: .semibold)).foregroundColor(pal.text).lineLimit(3)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
-            Button(action: model.micHandoff) {
-                Text("Dictate in app").font(.system(size: 13, weight: .bold)).foregroundColor(.white)
-                    .padding(.horizontal, 10).frame(height: 32)
-                    .background(Capsule().fill(Brand.accent))
-            }.buttonStyle(PressScale())
+            if case .error(let e) = dict.phase, case .needsWarm = e {
+                Button(action: model.enableWarmVoice) {
+                    Text("Open WriteWise").font(.system(size: 13, weight: .bold)).foregroundColor(.white)
+                        .padding(.horizontal, 10).frame(height: 32)
+                        .background(Capsule().fill(Brand.accent))
+                }.buttonStyle(PressScale())
+                Button(action: model.retryKeyboardMic) {
+                    Image(systemName: "arrow.clockwise").font(.system(size: 15, weight: .bold)).foregroundColor(pal.text)
+                        .frame(width: 32, height: 32).background(Circle().fill(pal.card))
+                }.buttonStyle(PressScale()).accessibilityLabel("Try the keyboard mic again")
+            } else {
+                Button(action: model.micHandoff) {
+                    Text("Dictate in app").font(.system(size: 13, weight: .bold)).foregroundColor(.white)
+                        .padding(.horizontal, 10).frame(height: 32)
+                        .background(Capsule().fill(Brand.accent))
+                }.buttonStyle(PressScale())
+            }
             Button(action: model.closePanel) {
                 Image(systemName: "xmark.circle.fill").font(.system(size: 22)).foregroundColor(pal.subtle)
             }.buttonStyle(PressScale())
@@ -365,7 +377,7 @@ struct ToolbarView: View {
                         .scaleEffect(micPulse ? 1.28 : 1.0)
                         .opacity(micPulse ? 0.2 : 0.9)
                 }
-                Image(systemName: recording ? "stop.fill" : "mic.fill")
+                Image(systemName: recording ? "checkmark" : "mic.fill")
                     .font(.system(size: 20, weight: .bold))
                     .foregroundColor(recording ? .white : Color(white: 0.12))
                     .frame(width: 42, height: 42)
@@ -382,7 +394,8 @@ struct ToolbarView: View {
             .animation(.spring(response: 0.18, dampingFraction: 0.6), value: dict.level)
         }
         .buttonStyle(PressScale())
-        .accessibilityLabel(recording ? "Stop dictation" : "Dictate")
+        .onLongPressGesture(minimumDuration: 0.5, perform: { model.micLongPressed() })
+        .accessibilityLabel(recording ? "Finish dictation" : "Dictate (hold to open the Voice tab)")
     }
 
     /// Grey circular sparkle — improves or summarizes the text already in the message field, in place.
@@ -444,6 +457,54 @@ struct ToolbarView: View {
         }
     }
 
+    /// Recording bar on the keyboard itself: cancel ✕, live waveform, timer. The ✓ is the mic button on the right.
+    @ViewBuilder var recordingBar: some View {
+        if case .error(let e) = dict.phase {
+            Text(e.message).font(.system(size: 13, weight: .medium)).foregroundColor(pal.text)
+                .lineLimit(2).frame(maxWidth: .infinity, alignment: .leading)
+        } else if dict.phase == .finishing {
+            HStack(spacing: 8) {
+                ProgressView().scaleEffect(0.85)
+                Text(dict.viaWarm ? "Transcribing with Whisper…" : "Cleaning up…")
+                    .font(.system(size: 15, weight: .semibold)).foregroundColor(pal.subtle).lineLimit(1)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        } else {
+            HStack(spacing: 8) {
+                Button(action: model.cancelDictation) {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 13, weight: .heavy)).foregroundColor(pal.text)
+                        .frame(width: 32, height: 32)
+                        .background(Circle().fill(pal.card))
+                }
+                .buttonStyle(PressScale())
+                .accessibilityLabel("Cancel dictation")
+                if dict.phase == .starting {
+                    Text(dict.viaWarm ? "Starting voice…" : "Starting the microphone…")
+                        .font(.system(size: 15, weight: .semibold)).foregroundColor(pal.subtle).lineLimit(1)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                } else {
+                    Circle().fill(Color.red).frame(width: 8, height: 8)
+                        .scaleEffect(micPulse ? 1.25 : 0.85)
+                        .opacity(micPulse ? 1 : 0.45)
+                    WaveBars(levels: Array(dict.levels.suffix(18)), color: Brand.accent)
+                        .frame(height: 26)
+                    TimelineView(.periodic(from: .now, by: 0.5)) { ctx in
+                        Text(Self.clock(from: dict.startedAt, to: ctx.date))
+                            .font(.system(size: 15, weight: .semibold, design: .monospaced))
+                            .foregroundColor(pal.text)
+                    }
+                }
+            }
+            .accessibilityLabel("Recording")
+        }
+    }
+
+    static func clock(from start: Date?, to now: Date) -> String {
+        let s = max(0, Int(now.timeIntervalSince(start ?? now)))
+        return String(format: "%d:%02d", s / 60, s % 60)
+    }
+
     @ViewBuilder var center: some View {
         if ui.toolRow != .none && !(ui.panel == .dictation) {
             ToolRowView(model: model, ui: ui, pal: pal)
@@ -452,19 +513,7 @@ struct ToolbarView: View {
                 .lineLimit(2).multilineTextAlignment(.center)
                 .transition(.opacity)
         } else if ui.panel == .dictation {
-            HStack(spacing: 8) {
-                if recording {
-                    Circle().fill(Color.red).frame(width: 8, height: 8)
-                        .scaleEffect(micPulse ? 1.25 : 0.85)
-                        .opacity(micPulse ? 1 : 0.45)
-                }
-                Text(dictationBarText)
-                    .font(.system(size: 16, weight: .semibold))
-                    .foregroundColor(dict.transcript.isEmpty ? pal.subtle : pal.text)
-                    .lineLimit(1)
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .accessibilityLabel("Live dictation")
+            recordingBar
         } else if ui.undoVisible || ui.sparkleBusy {
             if ui.sparkleBusy {
                 HStack(spacing: 6) {
@@ -1051,7 +1100,7 @@ struct KeyboardSettingsPanel: View {
                         }.pickerStyle(.segmented)
                     }
                     toggle("Auto Grammar", ui.autoGrammarOn, model.setAutoGrammar)
-                    toggle("Mic opens WriteWise Voice (Whisper)", ui.voiceViaApp, model.setVoiceViaApp)
+                    toggle("Mic tap opens the WriteWise Voice tab (instead of recording here)", ui.voiceViaApp, model.setVoiceViaApp)
                     row("Voice Mode") {
                         Picker("", selection: Binding(get: { ui.voiceMode }, set: { model.setVoiceMode($0) })) {
                             ForEach(VoiceMode.allCases) { Text($0.title).tag($0) }

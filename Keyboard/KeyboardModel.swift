@@ -146,7 +146,7 @@ final class UIState: ObservableObject {
     @Published var autoGrammarOn = true
     @Published var voiceMode: VoiceMode = .cleanEnglish
     @Published var hasAPIKey = false
-    @Published var voiceViaApp = true
+    @Published var voiceViaApp = false
     @Published var sparkleBusy = false
     /// Shown in the compact strip above the keys after sparkle or Auto Grammar.
     @Published var undoVisible = false
@@ -170,12 +170,16 @@ final class DictationState: ObservableObject {
         didSet { SharedStore.shared.voiceMode = voiceMode }
     }
     @Published var onDevice = false
-    /// Finished transcript waiting for Insert (already repaired / cleaned).
+    /// Recording through the app's warm session (Whisper) instead of inside the keyboard.
+    @Published var viaWarm = false
+    @Published var startedAt: Date?
 
     func reset() {
         phase = .starting
         transcript = ""
         level = 0
+        viaWarm = false
+        startedAt = nil
         levels = Array(repeating: 0.05, count: levels.count)
     }
 
@@ -2185,8 +2189,25 @@ final class KeyboardModel: KeyGridDelegate, EmojiPanelDelegate {
             if case .error = dict.phase { closePanel() } else { finishDictation() }
             return
         }
-        // Hex / Wispr-style: keyboards can't run Whisper, so the mic opens WriteWise Voice and the text comes back.
+        // Opt-in only (Settings): the mic opens the WriteWise Voice tab and the text comes back.
         if store.voiceViaApp { micHandoff(); return }
+        // Default: record inside the keyboard. Only if this phone refused the keyboard mic does it use the warm session.
+        if store.micCaptureBroken { startWarmVoice(); return }
+        startDictation()
+    }
+
+    /// Long-press on the mic: open the full Voice tab (never while recording).
+    func micLongPressed() {
+        guard ui.panel != .dictation else { return }
+        micHandoff()
+    }
+
+    func retryVoice() {
+        if store.micCaptureBroken { startWarmVoice() } else { startDictation() }
+    }
+
+    func retryKeyboardMic() {
+        store.micCaptureBroken = false
         startDictation()
     }
 
@@ -2219,6 +2240,7 @@ final class KeyboardModel: KeyGridDelegate, EmojiPanelDelegate {
         livePrefix = (before.last.map { !$0.isWhitespace } ?? false) ? " " : ""
         d.onStarted = { onDevice in
             state.onDevice = onDevice
+            state.startedAt = Date()
             withAnimation(.easeOut(duration: 0.2)) { state.phase = .listening }
         }
         d.onText = { [weak self] t in
@@ -2227,15 +2249,23 @@ final class KeyboardModel: KeyGridDelegate, EmojiPanelDelegate {
         }
         d.onLevel = { l in state.push(l) }
         d.onError = { [weak self] e in
+            guard let self = self else { return }
+            self.dictation = nil
+            if e.shouldTryWarm && !self.store.voiceViaApp {
+                // The extension was refused the mic (or couldn't capture): remember it and use the warm session.
+                self.store.micCaptureBroken = true
+                self.startWarmVoice(reason: e.message)
+                return
+            }
             state.phase = .error(e)
-            self?.dictation = nil
-            self?.controller?.layoutForState()
+            self.controller?.layoutForState()
         }
         d.onAutoFinish { [weak self] text in self?.dictationFinished(text) }
         d.start()
     }
 
     func finishDictation() {
+        if warmState != .idle { stopWarmRecording(); return }
         guard let d = dictation else { closePanel(); return }
         dict.phase = .finishing
         d.stop { [weak self] text in self?.dictationFinished(text) }
@@ -2316,6 +2346,8 @@ final class KeyboardModel: KeyGridDelegate, EmojiPanelDelegate {
     func releaseAudio() {
         webCapture?.tearDown()
         webCapture = nil
+        warmClientStore?.release()
+        warmClientStore = nil
     }
 
     func copyDictationDetails(_ e: DictationError) {
@@ -2324,6 +2356,11 @@ final class KeyboardModel: KeyGridDelegate, EmojiPanelDelegate {
     }
 
     func cancelDictation() {
+        if warmState != .idle {
+            if warmState != .finishing { warmClientStore?.cancel() }   // already transcribing: let the text arrive
+            warmState = .idle
+            warmTimeout?.cancel()
+        }
         dictation?.cancel()
         dictation = nil
         dict.reset()
@@ -2337,6 +2374,15 @@ final class KeyboardModel: KeyGridDelegate, EmojiPanelDelegate {
     }
 
     func checkPendingDictation() {
+        // Back from "Open WriteWise once": tell the user the voice session is on.
+        if case .error(let e) = dict.phase, case .needsWarm = e {
+            warmClient().ping { [weak self] alive in
+                guard let self = self, alive, case .error(let e2) = self.dict.phase, case .needsWarm = e2 else { return }
+                self.dict.reset()
+                self.setPanel(.none)
+                self.showToast("Voice is on — tap the mic to talk", seconds: 3)
+            }
+        }
         if let t = store.takePendingDictation() {
             store.awaitingDictationAt = nil
             store.awaitingDictationClip = nil
@@ -2364,6 +2410,143 @@ final class KeyboardModel: KeyGridDelegate, EmojiPanelDelegate {
         store.awaitingDictationClip = UIPasteboard.general.string
         showToast("Opening WriteWise Voice — talk, tap stop, then swipe back")
         openApp("dictate")
+    }
+
+    // MARK: Warm voice session (app records in the background; the keyboard button drives it)
+
+    enum WarmState { case idle, starting, recording, finishing }
+    private(set) var warmState: WarmState = .idle
+    private var warmClientStore: KeyboardWarm?
+    private var warmTimeout: DispatchWorkItem?
+    private var warmPasteCount = 0
+
+    private func warmClient() -> KeyboardWarm {
+        if let w = warmClientStore { return w }
+        let w = KeyboardWarm()
+        w.onStarted = { [weak self] in
+            guard let self = self, self.warmState == .starting else { return }
+            self.warmTimeout?.cancel()
+            self.warmState = .recording
+            self.dict.startedAt = Date()
+            withAnimation(.easeOut(duration: 0.2)) { self.dict.phase = .listening }
+        }
+        w.onLevel = { [weak self] l in
+            guard let self = self, self.warmState == .recording else { return }
+            self.dict.push(CGFloat(l))
+        }
+        w.onResult = { [weak self] in self?.warmResult() }
+        w.onEmpty = { [weak self] in self?.warmEnded(toast: "Didn't catch that — try again") }
+        w.onFailed = { [weak self] in self?.warmEnded(toast: "Voice couldn't transcribe that — try again") }
+        w.onCold = { [weak self] in
+            guard let self = self, self.warmState != .idle else { return }
+            self.warmState = .idle
+            self.warmTimeout?.cancel()
+            self.dict.phase = .error(.needsWarm("The voice session in WriteWise ended."))
+            self.controller?.layoutForState()
+        }
+        warmClientStore = w
+        return w
+    }
+
+    /// Mic tap on a phone where the keyboard itself can't record. Never opens the app by itself.
+    func startWarmVoice(reason: String? = nil) {
+        dictation?.cancel()
+        dictation = nil
+        dict.reset()
+        dict.viaWarm = true
+        resetLive()
+        ui.toolRow = .none
+        setPanel(.dictation)
+        guard let c = controller else { return }
+        store.recordKeyboardStatus(fullAccess: c.hasFullAccess)
+        guard c.hasFullAccess else {
+            dict.phase = .error(.needsFullAccess)
+            c.layoutForState()
+            return
+        }
+        warmClient().ping { [weak self] alive in
+            guard let self = self, self.ui.panel == .dictation, self.warmState == .idle else { return }
+            if alive {
+                self.beginWarmRecording()
+            } else {
+                self.dict.phase = .error(.needsWarm(reason ?? ""))
+                self.controller?.layoutForState()
+            }
+        }
+    }
+
+    private func beginWarmRecording() {
+        warmState = .starting
+        dict.phase = .starting
+        dict.viaWarm = true
+        warmClient().start()
+        scheduleWarmTimeout(4) { [weak self] in
+            guard let self = self, self.warmState == .starting else { return }
+            self.warmState = .idle
+            self.dict.phase = .error(.needsWarm("WriteWise didn't answer the voice session."))
+            self.controller?.layoutForState()
+        }
+    }
+
+    private func stopWarmRecording() {
+        guard warmState == .starting || warmState == .recording else { return }
+        warmState = .finishing
+        dict.phase = .finishing
+        warmPasteCount = UIPasteboard.general.changeCount
+        warmClient().stop()
+        scheduleWarmTimeout(120) { [weak self] in
+            guard let self = self, self.warmState == .finishing else { return }
+            self.warmState = .idle
+            self.dict.reset()
+            self.setPanel(.none)
+            self.showToast("Transcribing took too long — try again", seconds: 3)
+        }
+    }
+
+    private func scheduleWarmTimeout(_ seconds: Double, _ work: @escaping () -> Void) {
+        warmTimeout?.cancel()
+        let item = DispatchWorkItem(block: work)
+        warmTimeout = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + seconds, execute: item)
+    }
+
+    private func warmEnded(toast: String) {
+        guard warmState != .idle else { return }
+        warmTimeout?.cancel()
+        warmState = .idle
+        dict.reset()
+        setPanel(.none)
+        showToast(toast, seconds: 3)
+    }
+
+    private func warmResult() {
+        guard warmState == .finishing else { return }
+        warmTimeout?.cancel()
+        warmState = .idle
+        var text = store.takePendingDictation()
+        if text == nil, controller?.hasFullAccess == true, UIPasteboard.general.changeCount != warmPasteCount {
+            text = UIPasteboard.general.string?.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        dict.reset()
+        setPanel(.none)
+        guard let t = text, !t.isEmpty else {
+            showToast("Transcribed, but the text didn't reach the keyboard — check Allow Full Access", seconds: 4)
+            return
+        }
+        insertSmart(t)
+        store.updateVoiceMemory { $0.noteUsed(t) }
+        lastVoiceInsert = (t, CACurrentMediaTime())
+        syncContext()
+        updateAutoShift()
+        scheduleCheck()
+        armVoiceEditWatch()
+    }
+
+    /// Error card button: the one-time trip to the app that starts the voice session.
+    func enableWarmVoice() {
+        gridFeedback()
+        showToast("Start the voice session, then swipe back", seconds: 3)
+        openApp("warm")
     }
 
     /// Logo tap: show or hide the straight tool row in place of the predictions.

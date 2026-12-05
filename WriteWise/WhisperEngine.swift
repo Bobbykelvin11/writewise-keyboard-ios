@@ -3,6 +3,7 @@ import AVFoundation
 import Speech
 #if canImport(WhisperKit)
 import WhisperKit
+import CoreML
 #endif
 
 /// On-device Whisper (WhisperKit, MIT, argmaxinc). App only: never linked into the keyboard (memory cap).
@@ -19,6 +20,8 @@ final class WhisperEngine: ObservableObject {
     private var kit: WhisperKit?
     #endif
     private var loadedModel = ""
+    /// The warm keyboard session keeps the model loaded between dictations.
+    var holdLoaded = false
 
     static let models = ["tiny", "base"]
     static func sizeNote(_ m: String) -> String { m == "base" ? "about 145 MB" : "about 75 MB" }
@@ -48,7 +51,10 @@ final class WhisperEngine: ObservableObject {
         defer { loading = false }
         do {
             let name = "openai_whisper-\(model).en"
-            let k = try await WhisperKit(WhisperKitConfig(model: name, verbose: false, prewarm: true, load: true, download: true))
+            // Neural Engine / CPU only: no GPU work, so it can also run while the app is in the background.
+            let compute = ModelComputeOptions(melCompute: .cpuAndNeuralEngine, audioEncoderCompute: .cpuAndNeuralEngine,
+                                              textDecoderCompute: .cpuAndNeuralEngine, prefillCompute: .cpuOnly)
+            let k = try await WhisperKit(WhisperKitConfig(model: name, computeOptions: compute, verbose: false, prewarm: true, load: true, download: true))
             kit = k
             loadedModel = model
             ready = true
@@ -73,7 +79,7 @@ final class WhisperEngine: ObservableObject {
         let results = try await k.transcribe(audioPath: url.path, decodeOptions: opts)
         let text = VoiceText.cleanWhisper(results.map(\.text).joined(separator: " "))
         status = "Whisper \(loadedModel) ready (on-device)."
-        if !keepWarm { unload() }
+        if !keepWarm && !holdLoaded { unload() }
         return text
         #else
         throw NSError(domain: "WriteWise", code: 2, userInfo: [NSLocalizedDescriptionKey: "Whisper isn't in this build."])
