@@ -33,6 +33,10 @@
 			</array>
 		</dict>
 	</array>
+	<key>UIBackgroundModes</key>
+	<array>
+		<string>audio</string>
+	</array>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>WriteWise uses the microphone so you can dictate text by voice.</string>
 	<key>NSSpeechRecognitionUsageDescription</key>

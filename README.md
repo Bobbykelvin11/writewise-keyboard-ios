@@ -50,3 +50,8 @@ tone rewrites, AI writing and voice dictation. Independent project, not affiliat
 ### Credits
 - Voice features are inspired by [Hex](https://github.com/kitlangton/Hex) by Kit Langton, MIT License, Copyright (c) 2025 Kit Langton. No Hex source code is copied.
 - On-device transcription uses [WhisperKit](https://github.com/argmaxinc/WhisperKit) by Argmax, MIT License.
+
+## 1.12.1 — the mic stays on the keyboard
+
+- Tap the mic: recording happens **inside the keyboard** (recording bar: cancel ✕, live waveform, timer, ✓). Words are typed live and cleaned to standard English when you tap ✓. "Mic tap opens the WriteWise Voice tab" is now **off by default**; long-press the mic to open the Voice tab.
+- If this phone refuses the keyboard mic, the keyboard switches (once, remembered for 7 days) to the **warm voice session**: open WriteWise once (`writewise://warm`), the app holds a background audio session (UIBackgroundModes `audio`, kept warm 5/10/30 min), and from then on the keyboard button starts and stops recording; the app transcribes with Whisper and sends the text back. Keyboard and app talk with Darwin notifications, so this works without an App Group.

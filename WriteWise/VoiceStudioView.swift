@@ -102,6 +102,7 @@ struct VoiceStudioView: View {
                         Label("Saved for the keyboard. Swipe back to your app — it inserts automatically.", systemImage: "checkmark.circle.fill")
                             .font(.footnote).foregroundColor(Brand.teal)
                     }
+                    WarmCard()
                     settingsCard
                     NavigationLink { VoiceHistoryView(lib: lib) } label: {
                         Label("History (\(lib.history.count))", systemImage: "clock.arrow.circlepath").frame(maxWidth: .infinity, alignment: .leading)

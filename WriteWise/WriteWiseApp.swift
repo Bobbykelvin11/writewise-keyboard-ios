@@ -22,6 +22,9 @@ struct WriteWiseApp: App {
                     if url.host == "dictate" || url.path.contains("dictate") {
                         router.tab = 3
                         router.autoDictate = true
+                    } else if url.host == "warm" {
+                        router.tab = 3
+                        Task { await WarmSession.shared.enable() }
                     } else if url.host == "permissions" {
                         router.tab = 0
                         Permissions.request()
