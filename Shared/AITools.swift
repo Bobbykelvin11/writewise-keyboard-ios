@@ -73,11 +73,13 @@ enum TextLength: String, CaseIterable, Codable, Identifiable {
 }
 
 enum WritingTone: String, CaseIterable, Codable, Identifiable {
-    case professional, business, academic, confident, friendly, happy, flirty, romantic, sad, angry, sarcastic, witty
+    case formal, friendly, confident, funny, professional, business, academic, happy, flirty, romantic, sad, angry, sarcastic, witty
     var id: String { rawValue }
     var title: String { rawValue.capitalized }
     var emoji: String {
         switch self {
+        case .formal: return "🎩"
+        case .funny: return "🤣"
         case .professional: return "🧐"
         case .business: return "💼"
         case .academic: return "📚"
@@ -94,6 +96,8 @@ enum WritingTone: String, CaseIterable, Codable, Identifiable {
     }
     var guide: String {
         switch self {
+        case .formal: return "formal, polite and correct"
+        case .funny: return "funny and lighthearted, with gentle humor"
         case .professional: return "professional, polished and courteous"
         case .business: return "businesslike, concise and to the point"
         case .academic: return "academic, precise and well-structured"

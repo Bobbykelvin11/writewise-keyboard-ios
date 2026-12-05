@@ -153,6 +153,8 @@ final class SharedStore {
         voiceMemory = m
     }
     func clearVoiceMemory() { voiceMemory = VoiceMemory() }
+    /// Keyboard mic opens the app's Voice screen (Whisper) instead of in-keyboard live voice.
+    var voiceViaApp: Bool { get { bool("voiceViaApp", true) } set { defaults.set(newValue, forKey: "voiceViaApp") } }
     var boldKeys: Bool { get { bool("boldKeys", true) } set { defaults.set(newValue, forKey: "boldKeys") } }
     var showTone: Bool { get { bool("showTone", true) } set { defaults.set(newValue, forKey: "showTone") } }
     var uppercaseLabels: Bool { get { bool("uppercaseLabels", true) } set { defaults.set(newValue, forKey: "uppercaseLabels") } }

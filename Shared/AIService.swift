@@ -295,7 +295,7 @@ enum AIService {
             guard !x.isEmpty else { return nil }
             switch t {
             case .professional, .business: return RewriteEngine.professional(x)
-            case .academic: return RewriteEngine.formal(x)
+            case .academic, .formal: return RewriteEngine.formal(x)
             case .confident: return RewriteEngine.confident(x)
             case .friendly, .happy: return RewriteEngine.friendly(x)
             default: return nil
@@ -435,6 +435,24 @@ enum AIService {
             return text
         }
         throw AIError.network("The free AI didn't return any text (HTTP \(code)).")
+    }
+
+    /// AI Chat screen in the app: same engine order (Apple on-device -> your key -> free AI). No invented offline answers.
+    static func chatReply(_ turns: [(role: String, text: String)], allowNetwork: Bool) async throws -> AIOutput {
+        let s = SharedStore.shared
+        let system = "You are WriteWise AI, a friendly, knowledgeable assistant inside a writing app. Answer the user's latest message directly and specifically, using the conversation for context. Be clear and helpful; use short paragraphs or lists when useful." + PidginEnglish.standardEnglishRule
+        var user = "Conversation so far:\n"
+        for t in turns.suffix(12) { user += (t.role == "user" ? "User: " : "Assistant: ") + t.text + "\n" }
+        user += "\nWrite the assistant's next reply to the user's latest message. Output only the reply."
+        if (s.provider == .auto || s.provider == .onDevice) && onDeviceAvailable,
+           let raw = try? await runOnDevice(system: system, user: user) {
+            let out = clean(raw)
+            if !out.isEmpty { return AIOutput(text: out, engine: "Apple on-device AI") }
+        }
+        if let net = await tryNetwork(system: system, user: user, allowNetwork: allowNetwork, temperature: 0.7) {
+            return AIOutput(text: net.text, engine: net.engine)
+        }
+        throw AIError.needsAI(needsKeyNotice)
     }
 
     static func runOnDevice(system: String, user: String) async throws -> String {
