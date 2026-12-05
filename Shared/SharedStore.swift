@@ -154,7 +154,17 @@ final class SharedStore {
     }
     func clearVoiceMemory() { voiceMemory = VoiceMemory() }
     /// Keyboard mic opens the app's Voice screen (Whisper) instead of in-keyboard live voice.
-    var voiceViaApp: Bool { get { bool("voiceViaApp", true) } set { defaults.set(newValue, forKey: "voiceViaApp") } }
+    /// 1.12.1: OFF by default (new key, so installs that had the 1.12.0 default are migrated to off).
+    var voiceViaApp: Bool { get { bool("voiceViaApp2", false) } set { defaults.set(newValue, forKey: "voiceViaApp2") } }
+    /// Set when the keyboard process was refused the mic / capture failed: the mic then uses the app's warm session.
+    /// Expires after 7 days so a fixed phone goes back to in-keyboard recording.
+    var micCaptureBroken: Bool {
+        get {
+            let t = defaults.double(forKey: "micCaptureBrokenAt")
+            return t > 0 && Date().timeIntervalSince1970 - t < 7 * 86400
+        }
+        set { defaults.set(newValue ? Date().timeIntervalSince1970 : 0, forKey: "micCaptureBrokenAt") }
+    }
     var boldKeys: Bool { get { bool("boldKeys", true) } set { defaults.set(newValue, forKey: "boldKeys") } }
     var showTone: Bool { get { bool("showTone", true) } set { defaults.set(newValue, forKey: "showTone") } }
     var uppercaseLabels: Bool { get { bool("uppercaseLabels", true) } set { defaults.set(newValue, forKey: "uppercaseLabels") } }

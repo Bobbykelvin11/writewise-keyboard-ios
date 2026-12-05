@@ -8,9 +8,13 @@ enum DictationError: Equatable {
     case micDenied(String)
     case speechDenied(String)
     case failed(summary: String, detail: String)
+    /// The keyboard process can't record on this phone: the app's warm session does it instead.
+    case needsWarm(String)
 
     var message: String {
         switch self {
+        case .needsWarm:
+            return "Open WriteWise once to enable voice. Then swipe back and tap the mic — it records here, without leaving the keyboard."
         case .needsFullAccess:
             return "Voice typing needs Full Access. Go to Settings > General > Keyboard > Keyboards > WriteWise and turn on Allow Full Access."
         case .micDenied:
@@ -27,6 +31,16 @@ enum DictationError: Equatable {
         case .needsFullAccess: return "Step: Full Access check\nhasFullAccess = false"
         case .micDenied(let d), .speechDenied(let d): return d
         case .failed(_, let d): return d
+        case .needsWarm(let r): return r.isEmpty ? "Warm voice session is not running." : "Keyboard mic problem:\n" + r
+        }
+    }
+
+    /// Worth switching to the app's warm session (mic refused or capture / recognition could not start).
+    var shouldTryWarm: Bool {
+        switch self {
+        case .needsFullAccess, .needsWarm: return false
+        case .micDenied, .speechDenied: return true
+        case .failed(let s, _): return !s.hasPrefix("No speech was detected")
         }
     }
 
