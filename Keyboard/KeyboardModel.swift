@@ -2702,7 +2702,7 @@ final class KeyboardModel: KeyGridDelegate, EmojiPanelDelegate {
 
     /// Called after every key, so it must be nearly free: no proxy IPC, no disk. Only sentence ends / spaces arm it.
     func scheduleAutoGrammar(after typed: String) {
-        guard sAutoGrammar, !sVoiceNigerian, let last = typed.last else { return }
+        guard sAutoGrammar, let last = typed.last else { return }
         let terminator = ".!?\n".contains(last)
         let space = last == " "
         guard terminator || space else { return }
@@ -2716,7 +2716,7 @@ final class KeyboardModel: KeyGridDelegate, EmojiPanelDelegate {
     }
 
     private func runAutoGrammar(snapshot: String, idle: Bool, gen: Int) {
-        guard sAutoGrammar, !sVoiceNigerian, grammarGen.isCurrent(gen) else { return }
+        guard sAutoGrammar, grammarGen.isCurrent(gen) else { return }
         guard String(ctx.suffix(600)) == snapshot else { return }      // typing moved on
         bgQueue.async { [weak self] in
             guard let self = self else { return }

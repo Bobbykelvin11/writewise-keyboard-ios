@@ -54,3 +54,32 @@ final class SparkleJobTests: XCTestCase {
         XCTAssertTrue(SparkleJob.reply.instructions(variation: 2).contains("version 3"))
     }
 }
+
+final class StandardEnglishOutputTests: XCTestCase {
+    let pidginInputs = [
+        "abeg how far, wetin dey happen for there?",
+        "I no sabi wetin una dey talk sha, no wahala",
+        "oya make we go, I dey come now now",
+    ]
+
+    func testGuardRemovesPidginMarkers() {
+        for i in pidginInputs {
+            let out = PidginEnglish.ensureStandard(i)
+            XCTAssertFalse(PidginEnglish.looksLikePidgin(out), "Pidgin left in: \(out)")
+            XCTAssertFalse(out.isEmpty)
+        }
+    }
+
+    func testOfflineReplyFallbackIsStandardEnglish() {
+        for i in pidginInputs {
+            let reply = ReplyCore.blendTemplate(PidginEnglish.ensureStandard(i), styles: ReplyCore.defaultSelection, personalVocab: [], lastMe: nil)
+            XCTAssertFalse(PidginEnglish.looksLikePidgin(PidginEnglish.ensureStandard(reply)), reply)
+        }
+    }
+
+    func testSparklePromptsDemandStandardEnglish() {
+        XCTAssertTrue(PidginEnglish.standardEnglishRule.contains("Never write Nigerian Pidgin"))
+        XCTAssertFalse(PidginEnglish.looksLikePidgin("Here is the gist of the plan."))
+        XCTAssertEqual(VoiceMode.defaultMode, .cleanEnglish)
+    }
+}

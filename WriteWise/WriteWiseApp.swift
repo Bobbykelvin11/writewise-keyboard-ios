@@ -363,7 +363,7 @@ struct SettingsView: View {
                     Picker("Voice Mode", selection: $m.voiceMode) {
                         ForEach(VoiceMode.allCases) { Text($0.title).tag($0) }
                     }
-                    Text("Clean English is the default output. Recognition prefers Nigerian English (en-NG) for the accent, then falls back to US English. Nigerian mode keeps your words and only adds light punctuation. Auto Grammar skips Pidgin. Voice typing, key clicks and your AI key need Allow Full Access. If a change here doesn't reach the keyboard (free Apple ID sideloads can't share settings), hold the W badge on the keyboard to change it there.")
+                    Text("Clean English is the default: speech in Nigerian English or Pidgin is understood (en-NG first, then US English) and written as proper standard English. 'Keep as said' is off by default and only affects voice. Everything else the keyboard writes is always standard English. Voice typing, key clicks and your AI key need Allow Full Access. If a change here doesn't reach the keyboard (free Apple ID sideloads can't share settings), hold the W badge on the keyboard to change it there.")
                         .font(.footnote).foregroundColor(.secondary)
                 }
 
