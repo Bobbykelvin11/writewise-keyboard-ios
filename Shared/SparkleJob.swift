@@ -27,15 +27,10 @@ enum SparkleJob: String, Equatable, CaseIterable {
         return .improve
     }
 
-    /// Each further tap: a different approach, always from the ORIGINAL text.
+    /// Each further tap stays on the same job: only the wording changes, never the topic.
     static func cycle(first: SparkleJob, round: Int) -> SparkleJob {
-        let rest: [SparkleJob]
-        switch first {
-        case .summarize: rest = [.improve, .expand, .reply]
-        case .reply: rest = [.reply, .rewriteDetailed, .expand]
-        default: rest = [.rewriteDetailed, .expand, .reply, .improve]
-        }
-        return round == 0 ? first : rest[(round - 1) % rest.count]
+        _ = round
+        return first
     }
 
     static func looksLikeArticle(_ t: String, words: Int, typedByUser: Bool) -> Bool {
@@ -72,19 +67,19 @@ enum SparkleJob: String, Equatable, CaseIterable {
         var s: String
         switch self {
         case .summarize:
-            s = "This is an article or long pasted text. Write a clear, well-organized summary in good English: the key points, names and numbers, in a few short sentences or bullet-like lines."
+            s = "This is an article or long pasted text, quoted below verbatim. Summarize ONLY that exact text: the key points, names and numbers it actually contains. Do not invent topics. Write a clear summary in standard English."
         case .reply:
-            s = "This is a message someone sent me. Write a warm, natural, detailed reply from me that answers everything they said or asked, in clear, correct English, ready to send. Write only the reply."
+            s = "Reply directly and specifically to this exact message, quoted below verbatim. Address every point and question it contains. Do not invent topics, people or details that are not in the message. Output only the reply in standard English."
         case .rewriteDetailed:
-            s = "Rewrite this into correct, clear, natural and DETAILED English. Fix every spelling, grammar and punctuation mistake, turn any Pidgin or texting shorthand into proper English, and make it fuller and more complete (add helpful detail and smooth sentences) while keeping exactly my meaning and intent. Do not answer it; it is my own message."
+            s = "Rewrite the exact message quoted below into correct, clear, natural and DETAILED standard English. Fix spelling, grammar and punctuation, turn any Pidgin or texting shorthand into proper English, and make it fuller while preserving the exact meaning and every detail. Do not answer it; it is my own message. Do not invent new topics."
         case .expand:
-            s = "This message is short. Expand it into a longer, fuller, well-written message with the same meaning and intent: about 3 to 5 sentences, warm and natural, correct English. Do not answer it; it is my own message."
+            s = "The exact message quoted below is short. Expand it into a longer, fuller, well-written message that keeps the same meaning and every detail: about 3 to 5 sentences, warm and natural, standard English. Do not answer it; it is my own message. Do not invent new topics."
         case .improve:
-            s = "Improve this message: correct English, better clarity, flow and word choice, and a bit more detail where it helps. Keep my meaning and intent. Do not answer it; it is my own message."
+            s = "Improve the exact message quoted below: correct English, better clarity, flow and word choice, and a bit more detail where it helps. Preserve the exact meaning and details. Do not answer it; it is my own message. Do not invent new topics."
         }
         s += " Output only the final text, with no quotes, labels or explanations."
         if variation > 0 {
-            s += " This is version \(variation + 1): use clearly different wording, sentence structure and length from any earlier version."
+            s += " This is version \(variation + 1): keep the exact same content, meaning and details as the original message; change only the wording, sentence structure and length. Do not drift onto a new topic or invent anything."
         }
         return s
     }

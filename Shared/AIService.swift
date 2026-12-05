@@ -53,19 +53,19 @@ enum WriteAction: String, CaseIterable, Identifiable {
 
     func instruction(language: String) -> String {
         switch self {
-        case .reply: return "Write a natural reply to the message below, as the person who received it. Keep it short (1-3 sentences) unless the message needs more."
+        case .reply: return "Reply directly and specifically to this exact message. Address every point and question it contains. Do not invent topics, people or details that are not in the message. Output only the reply in standard English."
         case .compose: return "Write the text described in the request."
-        case .improve: return "Improve the text: fix grammar, spelling and punctuation, and make it clearer and more fluent. Keep the meaning and roughly the same length."
-        case .shorten: return "Make the text shorter and more concise without losing key information."
-        case .lengthen: return "Expand the text with a little more detail and context, keeping the same tone and meaning."
-        case .formal: return "Rewrite the text in a formal tone."
-        case .casual: return "Rewrite the text in a relaxed, casual tone."
-        case .friendly: return "Rewrite the text in a warm, friendly tone."
-        case .confident: return "Rewrite the text so it sounds confident and direct. Remove hedging words."
-        case .professional: return "Rewrite the text in a clear, polished, professional tone suitable for work."
-        case .summarize: return "Summarize the text in one or two short sentences."
-        case .translate: return "Translate the text into \(language). Keep names and formatting."
-        case .fixGrammar: return "Fix only grammar, spelling, punctuation and capitalization. Remove filler words like um, uh and you know. Change nothing else."
+        case .improve: return "Improve this exact text: fix grammar, spelling and punctuation, and make it clearer and more fluent. Preserve the exact meaning and every detail. Do not invent topics or answer it as if it were a question."
+        case .shorten: return "Make this exact text shorter and more concise without losing key information or inventing anything."
+        case .lengthen: return "Expand this exact text with a little more detail and context, keeping the same tone, meaning and details. Do not invent new topics."
+        case .formal: return "Rewrite this exact text in a formal tone. Keep the meaning and details."
+        case .casual: return "Rewrite this exact text in a relaxed, casual tone. Keep the meaning and details."
+        case .friendly: return "Rewrite this exact text in a warm, friendly tone. Keep the meaning and details."
+        case .confident: return "Rewrite this exact text so it sounds confident and direct. Remove hedging words. Keep the meaning and details."
+        case .professional: return "Rewrite this exact text in a clear, polished, professional tone suitable for work. Keep the meaning and details."
+        case .summarize: return "Summarize this exact text in one or two short sentences. Use only facts that appear in it. Do not invent topics."
+        case .translate: return "Translate this exact text into \(language). Keep names and formatting."
+        case .fixGrammar: return "Fix only grammar, spelling, punctuation and capitalization in this exact text. Remove filler words like um, uh and you know. Change nothing else. Do not invent content."
         }
     }
 }
@@ -148,26 +148,27 @@ enum AIService {
     }
 
     static func buildPrompt(_ action: WriteAction, text: String, prompt: String, language: String, long: Bool) -> (String, String) {
-        var system = "You are WriteWise, a writing assistant built into a phone keyboard. Follow the task exactly. Output only the final text: no quotes, no explanations, no preamble, no markdown. Keep the user's meaning, names and facts. Answer in the same language as the input unless asked to translate."
+        var system = "You are WriteWise, a writing assistant built into a phone keyboard. Follow the task exactly. Output only the final text: no quotes, no explanations, no preamble, no markdown. Work from the exact message quoted in the user turn: keep its meaning, names, facts and details. Do not invent topics that are not in that message. Answer in the same language as the input unless asked to translate."
         system += nigerianStyleHint(for: text)
-        if long { system += " Longer, detailed output is fine when it helps." }
+        if long { system += " Longer, detailed output is fine when it helps, as long as it stays on this exact message." }
         var user = action.instruction(language: language)
         let p = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
         if action == .compose {
             user += "\n\nRequest: \(p)"
-            if !text.isEmpty { user += "\n\nContext (text already written):\n\"\"\"\n\(text)\n\"\"\"" }
+            if !text.isEmpty { user += "\n\nContext (text already written, verbatim):\n\"\"\"\n\(text)\n\"\"\"" }
         } else {
             if !p.isEmpty { user += "\nExtra instructions: \(p)" }
-            user += "\n\nText:\n\"\"\"\n\(text)\n\"\"\""
+            user += "\n\nThis is the exact message (verbatim — reply to or work on only this text; do not ignore or replace it):\n\"\"\"\n\(text)\n\"\"\""
         }
         return (system, user)
     }
 
     static func offline(_ action: WriteAction, text: String) -> String? {
+        if AIFallbacks.blocksInventedOutput(action.rawValue) { return nil }
         let t = PidginEnglish.ensureStandard(text.trimmingCharacters(in: .whitespacesAndNewlines))
         guard !t.isEmpty else { return nil }
         switch action {
-        case .improve: return RewriteEngine.improve(t)
+        case .improve, .lengthen: return RewriteEngine.improve(t)
         case .shorten: return RewriteEngine.shorten(t)
         case .formal: return RewriteEngine.formal(t)
         case .casual: return RewriteEngine.casual(t)
@@ -175,14 +176,11 @@ enum AIService {
         case .confident: return RewriteEngine.confident(t)
         case .professional: return RewriteEngine.professional(t)
         case .fixGrammar: return RewriteEngine.fixGrammar(t)
-        case .summarize: return RewriteEngine.basicSummary(t)
-        case .reply:
-            let r = ReplyCore.blendTemplate(t, styles: ReplyCore.defaultSelection, personalVocab: [], lastMe: nil)
-            return r.isEmpty ? nil : r
-        case .lengthen: return RewriteEngine.improve(t)
-        case .compose, .translate: return nil
+        case .reply, .compose, .summarize, .translate: return nil
         }
     }
+
+    static let needsKeyNotice = AIFallbacks.needsKeyNotice
 
     static func run(_ action: WriteAction, text: String, prompt: String = "", allowNetwork: Bool, long: Bool = false) async throws -> AIOutput {
         let s = SharedStore.shared
@@ -196,22 +194,17 @@ enum AIService {
                 if !out.isEmpty { return AIOutput(text: out, engine: "Apple on-device AI") }
             } catch { lastError = error }
         }
-        // Your API is the main engine for .custom and the fallback for .auto / .onDevice.
-        let useCustom = provider != .offline
-        if useCustom && s.hasCustomEndpoint && allowNetwork {
-            do {
-                let out = clean(try await runCustom(system: system, user: user))
-                if !out.isEmpty { return AIOutput(text: out, engine: "Your API · \(s.model.isEmpty ? "default" : s.model)") }
-            } catch { lastError = error }
+        if let net = await tryNetwork(system: system, user: user, allowNetwork: allowNetwork) {
+            return AIOutput(text: net.text, engine: net.engine)
         }
         if let off = offline(action, text: text) {
-            return AIOutput(text: off, engine: lastError == nil ? "Offline rules" : "Offline rules (AI failed: \(lastError!.localizedDescription))")
+            return AIOutput(text: off, engine: "Offline rules")
         }
-        if provider == .custom && s.hasCustomEndpoint && !allowNetwork {
+        if provider != .offline && s.hasUsableAPI && !allowNetwork {
             throw AIError.needsAI("Turn on Allow Full Access for the WriteWise keyboard so it can use your API key.")
         }
-        if let e = lastError { throw e }
-        throw AIError.needsAI("“\(action.title)” needs Apple Intelligence (iOS 26) or an AI key. Add a free key in the WriteWise app > Settings > AI.")
+        if let e = lastError, s.hasUsableAPI { throw e }
+        throw AIError.needsAI(needsKeyNotice)
     }
 
 
@@ -260,8 +253,8 @@ enum AIService {
         if (s.provider == .auto || s.provider == .onDevice) && onDeviceAvailable {
             candidate = try? await runOnDevice(system: system, user: user)
         }
-        if candidate == nil, allowNetwork, s.hasCustomEndpoint, s.provider != .offline {
-            candidate = try? await runCustom(system: system, user: user, temperature: 0.3)
+        if candidate == nil, let net = await tryNetwork(system: system, user: user, allowNetwork: allowNetwork, temperature: 0.3) {
+            candidate = net.text
         }
         if let c = candidate.map(clean), !c.isEmpty { return PidginEnglish.ensureStandard(c) }
         return PidginEnglish.ensureStandard(mapped)
@@ -281,20 +274,17 @@ enum AIService {
                 if !out.isEmpty { return AIOutput(text: out, engine: "Apple on-device AI") }
             } catch { lastError = error }
         }
-        if provider != .offline && s.hasCustomEndpoint && allowNetwork {
-            do {
-                let out = clean(try await runCustom(system: system, user: user, temperature: 0.7))
-                if !out.isEmpty { return AIOutput(text: out, engine: "Your API · \(s.model.isEmpty ? "default" : s.model)") }
-            } catch { lastError = error }
+        if let net = await tryNetwork(system: system, user: user, allowNetwork: allowNetwork, temperature: 0.7) {
+            return AIOutput(text: net.text, engine: net.engine)
         }
         if let off = offlineTask(task) {
             return AIOutput(text: off, engine: lastError == nil ? "Offline rules" : "Offline rules (AI failed: \(lastError!.localizedDescription))")
         }
-        if provider == .custom && s.hasCustomEndpoint && !allowNetwork {
+        if provider != .offline && s.hasUsableAPI && !allowNetwork {
             throw AIError.needsAI("Turn on Allow Full Access for the WriteWise keyboard so it can use your API key.")
         }
-        if let e = lastError { throw e }
-        throw AIError.needsAI("“\(task.title)” needs Apple Intelligence (iOS 26) or an AI key. Add a free key in the WriteWise app > Settings > AI.")
+        if let e = lastError, s.hasUsableAPI { throw e }
+        throw AIError.needsAI(needsKeyNotice)
     }
 
     /// What still works with no AI at all.
@@ -312,9 +302,8 @@ enum AIService {
             }
         case .checkGrammar(let text): return text.isEmpty ? nil : RewriteEngine.fixGrammar(text)
         case .paraphrase(let text): return text.isEmpty ? nil : RewriteEngine.improve(text)
-        case .reply(let m, _, _):
-            let t = ReplyCore.templates(m, styles: ReplyCore.defaultSelection)
-            return ReplyCore.defaultSelection.compactMap { t[$0] }.first
+        case .reply(_, _, _):
+            return nil
         case .synonyms(let w, _):
             let s = Thesaurus.shared.synonyms(for: w, limit: 8)
             return s.isEmpty ? nil : s.joined(separator: ", ")
@@ -332,8 +321,8 @@ enum AIService {
         let user = "Text:\n\"\"\"\n\(raw)\n\"\"\""
         var candidate: String?
         if onDeviceAvailable { candidate = try? await runOnDevice(system: system, user: user) }
-        if candidate == nil, allowNetwork, SharedStore.shared.hasCustomEndpoint, SharedStore.shared.provider != .offline {
-            candidate = try? await runCustom(system: system, user: user)
+        if candidate == nil, let net = await tryNetwork(system: system, user: user, allowNetwork: allowNetwork) {
+            candidate = net.text
         }
         if let c = candidate.map(clean), !c.isEmpty, DictationPolish.sameWords(raw, c) { return c }
         return rules
@@ -342,12 +331,13 @@ enum AIService {
     // MARK: AI Reply (one blended message from the styles you tapped)
 
     /// Streams a single reply that blends every selected style; `update` runs on the main queue with the text + engine name.
-    /// Order: Apple on-device model (streaming) -> your API -> blended offline templates.
+    /// Order: Apple on-device model (streaming) -> your API (Groq) -> free keyless AI. Never a template reply.
+    @discardableResult
     static func generateReply(styles: [String], history: [ConvoTurn], latest: String, draft: String, instruction: String,
-                              allowNetwork: Bool, update: @escaping (String, String) -> Void) async {
+                              allowNetwork: Bool, update: @escaping (String, String) -> Void) async -> Bool {
         let s = SharedStore.shared
         let ids = ReplyCore.normalize(styles)
-        guard !ids.isEmpty else { return }
+        guard !ids.isEmpty else { return false }
         let lastMe = history.last(where: { $0.who == "me" })?.text
         var vocab = s.personalWords
         let frequent = Personalizer.shared.read { m in
@@ -376,7 +366,7 @@ enum AIService {
                     let final = ReplyCore.cleanBlend(last, styles: ids)
                     if !final.isEmpty {
                         DispatchQueue.main.async { update(final, "Apple on-device AI") }
-                        return
+                        return true
                     }
                 } catch {
                     // fall through to the next engine
@@ -384,18 +374,67 @@ enum AIService {
             }
             #endif
         }
-        if s.provider != .offline && s.hasCustomEndpoint && allowNetwork {
-            if let raw = try? await runCustom(system: ReplyCore.systemPrompt, user: prompt, temperature: 0.85) {
-                let text = ReplyCore.cleanBlend(raw, styles: ids)
-                if !text.isEmpty {
-                    let engine = "Your API · " + (s.model.isEmpty ? "default" : s.model)
-                    DispatchQueue.main.async { update(text, engine) }
-                    return
-                }
+        if let net = await tryNetwork(system: ReplyCore.systemPrompt, user: prompt, allowNetwork: allowNetwork, temperature: 0.85) {
+            let text = ReplyCore.cleanBlend(net.text, styles: ids)
+            if !text.isEmpty {
+                DispatchQueue.main.async { update(text, net.engine) }
+                return true
             }
         }
-        let t = ReplyCore.blendTemplate(latest, styles: ids, personalVocab: vocab, lastMe: lastMe)
-        if !t.isEmpty { DispatchQueue.main.async { update(t, "Quick reply (no AI available)") } }
+        return false
+    }
+
+    /// Custom API (Groq etc.) first, then the keyless Pollinations text endpoint.
+    static func tryNetwork(system: String, user: String, allowNetwork: Bool, temperature: Double = 0.6) async -> (text: String, engine: String)? {
+        let s = SharedStore.shared
+        if s.provider == .offline || !allowNetwork { return nil }
+        if s.hasUsableAPI {
+            if let raw = try? await runCustom(system: system, user: user, temperature: temperature) {
+                let out = clean(raw)
+                if !out.isEmpty { return (out, "Your API · " + (s.model.isEmpty ? "default" : s.model)) }
+            }
+        }
+        if let raw = try? await runPollinations(system: system, user: user, temperature: temperature) {
+            let out = clean(raw)
+            if !out.isEmpty { return (out, "Free AI") }
+        }
+        return nil
+    }
+
+    /// Keyless text endpoint used in the user's other apps. Rate-limited (about one reply every 45 seconds).
+    static func runPollinations(system: String, user: String, temperature: Double = 0.6) async throws -> String {
+        guard let url = URL(string: "https://text.pollinations.ai/openai") else {
+            throw AIError.network("The free AI address isn't valid.")
+        }
+        var req = URLRequest(url: url, timeoutInterval: 45)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue("https://writewise.app", forHTTPHeaderField: "Referer")
+        req.setValue("WriteWiseKeyboard", forHTTPHeaderField: "User-Agent")
+        let body: [String: Any] = [
+            "model": "openai",
+            "temperature": temperature,
+            "messages": [["role": "system", "content": system], ["role": "user", "content": user]],
+        ]
+        req.httpBody = try JSONSerialization.data(withJSONObject: body)
+        let (data, resp) = try await URLSession.shared.data(for: req)
+        let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+        if code == 402 || code == 429 {
+            throw AIError.network("The no-key free AI is busy. Add a free Groq key in WriteWise for reliable replies.")
+        }
+        if let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] {
+            if let msg = errorMessage(json) { throw AIError.network(msg) }
+            if let choices = json["choices"] as? [[String: Any]],
+               let message = choices.first?["message"] as? [String: Any],
+               let content = message["content"] as? String, !content.isEmpty {
+                return content
+            }
+        }
+        if let text = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !text.isEmpty, code == 200, !text.hasPrefix("{") {
+            return text
+        }
+        throw AIError.network("The free AI didn't return any text (HTTP \(code)).")
     }
 
     static func runOnDevice(system: String, user: String) async throws -> String {
@@ -410,7 +449,7 @@ enum AIService {
     }
 
     static func normalizedBase() -> String {
-        var base = SharedStore.shared.baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        var base = SharedStore.shared.resolvedBaseURL
         while base.hasSuffix("/") { base.removeLast() }
         if base.hasSuffix("/chat/completions") { base = String(base.dropLast("/chat/completions".count)) }
         return base
@@ -440,7 +479,8 @@ enum AIService {
         let s = SharedStore.shared
         let model = s.model.trimmingCharacters(in: .whitespacesAndNewlines)
         do {
-            return try await chat(model: model.isEmpty ? "gpt-4o-mini" : model, system: system, user: user, temperature: temperature)
+            let fallback = normalizedBase().contains("groq.com") ? "llama-3.3-70b-versatile" : "gpt-4o-mini"
+            return try await chat(model: model.isEmpty ? fallback : model, system: system, user: user, temperature: temperature)
         } catch AIError.network(let msg) {
             // Groq retires models now and then: fall back to the small always-on model.
             let lower = msg.lowercased()

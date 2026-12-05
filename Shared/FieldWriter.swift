@@ -62,4 +62,54 @@ enum FieldWriter {
         f.replaceSubrange(r, with: cleaned)
         return f
     }
+
+    /// Typical iOS keyboard context windows. A hit means we are probably not seeing the whole field.
+    static let windowCaps: Set<Int> = [50, 64, 75, 100, 128, 150, 160, 200, 256, 500, 512, 800, 1024]
+
+    static func looksTruncated(before: String, after: String) -> Bool {
+        if windowCaps.contains(before.count) || windowCaps.contains(after.count) { return true }
+        if windowCaps.contains(before.utf16.count) || windowCaps.contains(after.utf16.count) { return true }
+        // Hosts often cap around 100 characters; walk whenever a side is long enough to be clipped.
+        if before.count >= 80 || after.count >= 80 { return true }
+        return false
+    }
+
+    /// Read the whole field. Uses before+after when they look complete; otherwise walks the caret
+    /// to the start, collects every window to the end, then puts the caret back.
+    /// Never concatenates overlapping windows (that used to duplicate the text).
+    static func readAll(_ p: FieldTextProxy, restoreCaret: Bool = true) -> String {
+        let before = p.beforeText ?? ""
+        let after = p.afterText ?? ""
+        if !looksTruncated(before: before, after: after) { return before + after }
+        var movedBack = 0
+        for _ in 0..<80 {
+            let b = p.beforeText ?? ""
+            if b.isEmpty { break }
+            let n = b.utf16.count
+            if n == 0 { break }
+            p.moveCaret(by: -n)
+            let now = p.beforeText ?? ""
+            if now == b { break }
+            movedBack += n
+        }
+        let leftover = p.beforeText ?? ""
+        var parts: [String] = []
+        for _ in 0..<80 {
+            let a = p.afterText ?? ""
+            if a.isEmpty { break }
+            let n = a.utf16.count
+            if n == 0 { break }
+            parts.append(a)
+            p.moveCaret(by: n)
+            if (p.afterText ?? "") == a { break }
+        }
+        let text = leftover + parts.joined()
+        if restoreCaret {
+            let origin = leftover.utf16.count + movedBack
+            let end = text.utf16.count
+            let delta = origin - end
+            if delta != 0 { p.moveCaret(by: delta) }
+        }
+        return text
+    }
 }
