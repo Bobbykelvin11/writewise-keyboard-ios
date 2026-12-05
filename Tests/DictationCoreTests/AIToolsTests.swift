@@ -17,8 +17,8 @@ final class AIToolsTests: XCTestCase {
     }
 
     func testTextPrefs() {
-        XCTAssertEqual(WritingTone.allCases.count, 12)
-        XCTAssertEqual(WritingTone.allCases.map(\.emoji).joined(), "🧐💼📚💪😊😄😘🥰😢😠🤓😂")
+        XCTAssertEqual(WritingTone.allCases.count, 14)
+        XCTAssertEqual(WritingTone.allCases.map(\.emoji).joined(), "🎩😊💪🤣🧐💼📚😄😘🥰😢😠🤓😂")
         let p = TextPrefs(type: .email, length: .long, tone: .romantic)
         let d = try! JSONEncoder().encode(p)
         XCTAssertEqual(try! JSONDecoder().decode(TextPrefs.self, from: d), p)

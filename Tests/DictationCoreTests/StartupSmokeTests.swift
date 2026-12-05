@@ -195,3 +195,23 @@ final class FullFieldReadTests: XCTestCase {
         XCTAssertEqual(f.caret, 5)
     }
 }
+
+final class VoiceTextTests: XCTestCase {
+    func testWhisperTagsRemoved() {
+        XCTAssertEqual(VoiceText.cleanWhisper(" [BLANK_AUDIO] Hello  there (music) "), "Hello there")
+    }
+    func testCustomWordCasing() {
+        XCTAssertEqual(VoiceText.applyCasing("i met tunde at lekki phase 1", words: ["Tunde", "Lekki"]), "i met Tunde at Lekki phase 1")
+        XCTAssertEqual(VoiceText.applyCasing("tundee stays", words: ["Tunde"]), "tundee stays")
+    }
+    func testHintsIncludeVocabAndPidgin() {
+        let h = VoiceText.hints(custom: [], vocab: ["Adaeze"])
+        XCTAssertTrue(h.contains("Adaeze"))
+        XCTAssertTrue(h.contains("wahala"))
+        XCTAssertLessThanOrEqual(h.count, 100)
+    }
+    func testNewTonesHaveGuides() {
+        XCTAssertEqual(Array(WritingTone.allCases.prefix(4)), [.formal, .friendly, .confident, .funny])
+        for t in WritingTone.allCases { XCTAssertFalse(t.guide.isEmpty) }
+    }
+}
