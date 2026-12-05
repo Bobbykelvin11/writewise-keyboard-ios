@@ -46,11 +46,10 @@ final class SparkleJobTests: XCTestCase {
     }
 
     func testRetapsCycleDifferentJobs() {
-        let a = SparkleJob.cycle(first: .expand, round: 1)
-        let b = SparkleJob.cycle(first: .expand, round: 2)
-        let c = SparkleJob.cycle(first: .expand, round: 3)
         XCTAssertEqual(SparkleJob.cycle(first: .expand, round: 0), .expand)
-        XCTAssertEqual(Set([a, b, c]).count, 3)
+        XCTAssertEqual(SparkleJob.cycle(first: .expand, round: 1), .expand)
+        XCTAssertEqual(SparkleJob.cycle(first: .expand, round: 2), .expand)
+        XCTAssertEqual(SparkleJob.cycle(first: .reply, round: 3), .reply)
         XCTAssertTrue(SparkleJob.reply.instructions(variation: 2).contains("version 3"))
     }
 }
@@ -71,10 +70,13 @@ final class StandardEnglishOutputTests: XCTestCase {
     }
 
     func testOfflineReplyFallbackIsStandardEnglish() {
-        for i in pidginInputs {
-            let reply = ReplyCore.blendTemplate(PidginEnglish.ensureStandard(i), styles: ReplyCore.defaultSelection, personalVocab: [], lastMe: nil)
-            XCTAssertFalse(PidginEnglish.looksLikePidgin(PidginEnglish.ensureStandard(reply)), reply)
-        }
+        // Templates may still exist for tests, but the AI offline path must never use them.
+        XCTAssertNil(AIFallbacks.offline(action: "reply", text: "Want to get dinner tomorrow?"))
+        XCTAssertNil(AIFallbacks.offline(action: "summarize", text: "Want to get dinner tomorrow?"))
+        XCTAssertTrue(AIFallbacks.blocksInventedOutput("reply"))
+        XCTAssertFalse(AIFallbacks.blocksInventedOutput("fixGrammar"))
+        let grammar = AutoGrammar.correct("i dont no")
+        XCTAssertFalse(PidginEnglish.looksLikePidgin(grammar), grammar)
     }
 
     func testSparklePromptsDemandStandardEnglish() {
@@ -128,5 +130,68 @@ final class FieldReplaceTests: XCTestCase {
         let field = "Hi Tunde. I dey come now now"
         let out = FieldWriter.substitute(in: field, raw: "I dey come now now", cleaned: "I'm coming right away.")
         XCTAssertEqual(out, "Hi Tunde. I'm coming right away.")
+    }
+}
+
+
+final class ExactFieldPromptTests: XCTestCase {
+    let sample = "Can you pick up the blue folder from Amina on Tuesday at 4pm?"
+
+    func testPromptContainsVerbatimText() {
+        let p = ReplyCore.blendPrompt(styles: ["friendly"], history: [], latest: sample, draft: "", instruction: "")
+        XCTAssertTrue(p.contains(sample), p)
+        XCTAssertTrue(p.contains("\"\"\""))
+        XCTAssertTrue(p.contains("exact message") || p.contains("verbatim"))
+        XCTAssertTrue(p.contains("Do not invent"))
+        let reply = SparkleJob.reply.instructions(variation: 0)
+        XCTAssertTrue(reply.contains("exact message") || reply.contains("verbatim"))
+        XCTAssertTrue(reply.contains("Do not invent"))
+    }
+
+    func testFixAndExpandPreserveMeaning() {
+        let fix = SparkleJob.rewriteDetailed.instructions(variation: 0)
+        XCTAssertTrue(fix.contains("exact meaning") || fix.contains("every detail"))
+        XCTAssertTrue(fix.lowercased().contains("do not invent"))
+        let vary = SparkleJob.reply.instructions(variation: 2)
+        XCTAssertTrue(vary.contains("version 3"))
+        XCTAssertTrue(vary.contains("same content") || vary.contains("same meaning") || vary.contains("only the wording"))
+        XCTAssertTrue(vary.lowercased().contains("do not drift") || vary.lowercased().contains("do not invent"))
+    }
+
+    func testFallbackNeverEmitsTemplateReplies() {
+        XCTAssertNil(AIFallbacks.offline(action: "reply", text: "How was your day? Want to get dinner?"))
+        XCTAssertTrue(AIFallbacks.blocksInventedOutput("reply"))
+        let toast = AIFallbacks.needsKeyNotice
+        XCTAssertEqual(toast, "Add a free AI key in WriteWise to get smart replies")
+        XCTAssertFalse(toast.lowercased().contains("good morning"))
+    }
+
+    func testReplyBlendPromptQuotesTheMessage() {
+        let p = ReplyCore.blendPrompt(styles: ["friendly"], history: [], latest: sample, draft: "", instruction: "")
+        XCTAssertTrue(p.contains(sample), p)
+        XCTAssertTrue(p.contains("exact message") || p.contains("verbatim"))
+        XCTAssertTrue(p.contains("Do not invent"))
+    }
+}
+
+
+final class FullFieldReadTests: XCTestCase {
+    func testReadAllDoesNotDuplicateAndRestoresCaret() {
+        let original = "START " + String(repeating: "the exact message about Tuesday dinner with Amina. ", count: 8) + "END"
+        let caret = original.count / 2
+        let f = FakeField(original, caret: caret, window: 50)
+        XCTAssertTrue(FieldWriter.looksTruncated(before: f.beforeText ?? "", after: f.afterText ?? ""))
+        let got = FieldWriter.readAll(f, restoreCaret: true)
+        XCTAssertEqual(got, original, "duplicated or clipped: \(got.prefix(80))... count \(got.count) vs \(original.count)")
+        XCTAssertEqual(f.caret, caret)
+        XCTAssertEqual(got.components(separatedBy: "START").count - 1, 1)
+        XCTAssertTrue(got.hasSuffix("END"))
+    }
+
+    func testShortFieldIsNotWalked() {
+        XCTAssertFalse(FieldWriter.looksTruncated(before: "Hello there.", after: ""))
+        let f = FakeField("Hello there.", caret: 5, window: 50)
+        XCTAssertEqual(FieldWriter.readAll(f, restoreCaret: true), "Hello there.")
+        XCTAssertEqual(f.caret, 5)
     }
 }

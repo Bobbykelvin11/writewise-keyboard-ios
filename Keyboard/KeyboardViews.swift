@@ -1053,6 +1053,24 @@ struct KeyboardSettingsPanel: View {
                             ForEach(VoiceMode.allCases) { Text($0.title).tag($0) }
                         }.pickerStyle(.segmented)
                     }
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack {
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text("Free AI key").font(.system(size: 14, weight: .semibold)).foregroundColor(pal.text)
+                                Text(ui.hasAPIKey ? "A key is saved on this keyboard." : "Needed for smart replies if the app couldn't share the key.")
+                                    .font(.system(size: 11)).foregroundColor(pal.subtle)
+                            }
+                            Spacer()
+                            Button(action: model.pasteAPIKey) {
+                                Text(ui.hasAPIKey ? "Replace" : "Paste key")
+                                    .font(.system(size: 13, weight: .bold)).foregroundColor(Brand.accent)
+                            }.buttonStyle(PressScale())
+                        }
+                        Text("Get a free key at console.groq.com/keys, copy it, then tap Paste. Sideloaded apps often can't share the key from WriteWise Settings, so paste it here.")
+                            .font(.system(size: 11)).foregroundColor(pal.subtle)
+                    }
+                    .padding(.horizontal, 10).padding(.vertical, 8)
+                    .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(pal.card))
                     toggle("Bold keys", ui.boldKeys, model.setBoldKeys)
                     navRow("Feature Order", "Drag to order the AI tools: " + ui.toolOrder.prefix(3).map(\.title).joined(separator: ", ") + "…") {
                         draftOrder = ui.toolOrder

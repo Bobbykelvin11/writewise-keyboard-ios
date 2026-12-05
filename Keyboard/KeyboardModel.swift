@@ -121,6 +121,7 @@ final class UIState: ObservableObject {
     @Published var sourceKind: TextSourceKind = .empty
     @Published var autoGrammarOn = true
     @Published var voiceMode: VoiceMode = .cleanEnglish
+    @Published var hasAPIKey = false
     @Published var sparkleBusy = false
     /// Shown in the compact strip above the keys after sparkle or Auto Grammar.
     @Published var undoVisible = false
@@ -233,6 +234,8 @@ final class KeyboardModel: KeyGridDelegate, EmojiPanelDelegate {
         sVoiceNigerian = vm == .nigerian
         if ui.voiceMode != vm { ui.voiceMode = vm }
         if dict.voiceMode != vm { dict.voiceMode = vm }
+        let hasKey = !store.apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        if ui.hasAPIKey != hasKey { ui.hasAPIKey = hasKey }
         sTheme = store.theme
         sBold = store.boldKeys
         sKeySize = store.keySize
@@ -339,6 +342,27 @@ final class KeyboardModel: KeyGridDelegate, EmojiPanelDelegate {
         ui.autoGrammarOn = on
         if !on { grammarWork?.cancel(); grammarGen.next() }
     }
+    func pasteAPIKey() {
+        guard controller?.hasFullAccess == true else {
+            showToast("Turn on Allow Full Access to paste a key")
+            return
+        }
+        let raw = UIPasteboard.general.string?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard !raw.isEmpty else {
+            showToast("Copy your Groq key first, then tap Paste")
+            return
+        }
+        setAPIKey(raw)
+    }
+
+    func setAPIKey(_ key: String) {
+        store.apiKey = key
+        if store.provider == .offline { store.provider = .auto }
+        ui.hasAPIKey = !key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        showToast(key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "AI key cleared" : "AI key saved on this keyboard")
+    }
+
+
     func setVoiceMode(_ mode: VoiceMode) {
         store.voiceMode = mode
         sVoiceNigerian = mode == .nigerian
@@ -1493,10 +1517,9 @@ final class KeyboardModel: KeyGridDelegate, EmojiPanelDelegate {
             setPromptFocused(true)
         case .continueText:
             ui.toolPicker = .none
-            let before = (proxy?.selectedText).flatMap { $0.isEmpty ? nil : $0 } ?? (proxy?.documentContextBeforeInput ?? "")
-            let x = before.trimmingCharacters(in: .whitespacesAndNewlines)
+            let x = toolText()
             guard !x.isEmpty else { ui.errorText = "Type something first, then tap Continue Text."; return }
-            runTask(.continueText(String(x.suffix(1500))), tool: t)
+            runTask(.continueText(x), tool: t)
         case .checkGrammar:
             ui.toolPicker = .none
             let x = toolText()
@@ -1759,8 +1782,7 @@ final class KeyboardModel: KeyGridDelegate, EmojiPanelDelegate {
     }
 
     private func fieldText() -> String {
-        ((proxy?.documentContextBeforeInput ?? "") + (proxy?.documentContextAfterInput ?? ""))
-            .trimmingCharacters(in: .whitespacesAndNewlines)
+        gatherField(moveOnly: true).text.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     /// Field text first. Reply may also use a copied message or the saved conversation if the field is empty.
@@ -1771,11 +1793,11 @@ final class KeyboardModel: KeyGridDelegate, EmojiPanelDelegate {
         case .draft: return (s.text, "text in this field")
         case .copied: return (s.text, "copied message")
         case .empty:
+            // Only the field (or a copied message if the field is truly empty). Never a stale conversation turn.
             if controller?.hasFullAccess == true, UIPasteboard.general.hasStrings,
                let c = UIPasteboard.general.string?.trimmingCharacters(in: .whitespacesAndNewlines), !c.isEmpty {
                 return (c, "copied message")
             }
-            if let last = store.conversation.last(where: { $0.who == "them" }) { return (last.text, "conversation so far") }
             return ("", "")
         }
     }
@@ -1867,16 +1889,23 @@ final class KeyboardModel: KeyGridDelegate, EmojiPanelDelegate {
         let allow = controller?.hasFullAccess ?? false
         let styles = ui.replyBlendIDs
         let instruction = ui.replyInstruction
-        let message = String(src.text.suffix(2000))
-        Task {
-            await AIService.generateReply(styles: styles, history: history, latest: message, draft: draft,
+        let message = src.text
+        Task { [weak self] in
+            let ok = await AIService.generateReply(styles: styles, history: history, latest: message, draft: draft,
                                           instruction: instruction, allowNetwork: allow) { text, engine in
                 guard gen.isCurrent(g) else { return }
                 state.replyText = text
                 state.replyEngine = engine
                 state.selectedReplyID = "reply"
             }
-            DispatchQueue.main.async { if gen.isCurrent(g) { state.replyBusy = false } }
+            await MainActor.run {
+                guard gen.isCurrent(g) else { return }
+                state.replyBusy = false
+                if !ok, state.replyText.isEmpty {
+                    state.replyError = AIService.needsKeyNotice
+                    self?.showToast(AIService.needsKeyNotice)
+                }
+            }
         }
     }
 
@@ -2436,31 +2465,7 @@ final class KeyboardModel: KeyGridDelegate, EmojiPanelDelegate {
         if !moveOnly, let sel = p.selectedText, !sel.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             return (sel, true)
         }
-        // Walk back to the start, collecting unique windows.
-        var head: [String] = []
-        for _ in 0..<40 {
-            let before = p.documentContextBeforeInput ?? ""
-            if before.isEmpty { break }
-            let n = utf16Len(before)
-            if n == 0 { break }
-            head.append(before)
-            p.adjustTextPosition(byCharacterOffset: -n)
-            let now = p.documentContextBeforeInput ?? ""
-            if now.isEmpty || now == before { break }
-        }
-        // Walk forward to the end.
-        var tail: [String] = []
-        for _ in 0..<40 {
-            let after = p.documentContextAfterInput ?? ""
-            if after.isEmpty { break }
-            let n = utf16Len(after)
-            if n == 0 { break }
-            tail.append(after)
-            p.adjustTextPosition(byCharacterOffset: n)
-            let now = p.documentContextAfterInput ?? ""
-            if now.isEmpty || now == after { break }
-        }
-        return (head.reversed().joined() + tail.joined(), false)
+        return (FieldWriter.readAll(ProxyField(p), restoreCaret: true), false)
     }
 
     private func eraseFieldFromEnd(_ p: UITextDocumentProxy) {
