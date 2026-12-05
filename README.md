@@ -55,3 +55,9 @@ tone rewrites, AI writing and voice dictation. Independent project, not affiliat
 
 - Tap the mic: recording happens **inside the keyboard** (recording bar: cancel ✕, live waveform, timer, ✓). Words are typed live and cleaned to standard English when you tap ✓. "Mic tap opens the WriteWise Voice tab" is now **off by default**; long-press the mic to open the Voice tab.
 - If this phone refuses the keyboard mic, the keyboard switches (once, remembered for 7 days) to the **warm voice session**: open WriteWise once (`writewise://warm`), the app holds a background audio session (UIBackgroundModes `audio`, kept warm 5/10/30 min), and from then on the keyboard button starts and stops recording; the app transcribes with Whisper and sends the text back. Keyboard and app talk with Darwin notifications, so this works without an App Group.
+
+## 1.12.2 — voice, AI and autocorrect quality
+
+- Voice: ✓ now **replaces the whole field** with the cleaned text (Settings: "Voice replaces whole field", off = only the dictated part), with Undo. Long dictation rolls the recognition task over at a pause (no lost words past ~1 minute); auto-stop after 25 s of silence; recognizer hints put your custom word list and most-typed words first (max 100). Clean pass is validated (same words, English) with a fast local fallback.
+- AI: every tool returns only the result (meta text, labels and quotes are stripped); outputs are checked for English, empty, refusals and staying on the field text before they replace it; per-tool temperature; Groq llama-3.3-70b-versatile with one retry and fallback to llama-3.1-8b-instant; tapping again asks for and checks a genuinely different version.
+- Autocorrect: typing-aware ranking (neighbouring keys, swaps, doubled letters) and up to 2 slips for longer words; your Voice word list is never autocorrected; Autocorrect toggle in the keyboard settings.

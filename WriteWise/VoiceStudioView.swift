@@ -23,6 +23,7 @@ final class VoiceLibrary: ObservableObject {
         if let d = UserDefaults.standard.data(forKey: "voiceHistory"),
            let a = try? JSONDecoder().decode([VoiceHistoryItem].self, from: d) { history = a }
         vocab = UserDefaults.standard.stringArray(forKey: "voiceVocab") ?? []
+        if SharedStore.shared.voiceVocab != vocab { SharedStore.shared.voiceVocab = vocab }   // keyboard reads it too
     }
     func add(_ item: VoiceHistoryItem) {
         history.insert(item, at: 0)
@@ -38,10 +39,12 @@ final class VoiceLibrary: ObservableObject {
         guard !t.isEmpty, !vocab.contains(where: { $0.caseInsensitiveCompare(t) == .orderedSame }) else { return }
         vocab.append(t)
         UserDefaults.standard.set(vocab, forKey: "voiceVocab")
+        SharedStore.shared.voiceVocab = vocab
     }
     func removeWords(_ offsets: IndexSet) {
         vocab.remove(atOffsets: offsets)
         UserDefaults.standard.set(vocab, forKey: "voiceVocab")
+        SharedStore.shared.voiceVocab = vocab
     }
 }
 
