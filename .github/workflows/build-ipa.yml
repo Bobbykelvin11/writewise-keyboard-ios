@@ -78,6 +78,7 @@ jobs:
           if strings "$APPEX/WriteWiseKeyboard" | grep -q "WhisperKit"; then
             echo "WhisperKit leaked into the keyboard extension"; exit 1
           fi
+          /usr/libexec/PlistBuddy -c "Print :UIBackgroundModes" "$APP/Info.plist" | grep -q audio
           ls -la "$APP/Frameworks" 2>/dev/null || true
           for BIN in "$APP/WriteWise" "$APPEX/WriteWiseKeyboard"; do
             echo "== $BIN"
