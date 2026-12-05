@@ -149,6 +149,7 @@ enum AIService {
 
     static func buildPrompt(_ action: WriteAction, text: String, prompt: String, language: String, long: Bool) -> (String, String) {
         var system = "You are WriteWise, a writing assistant built into a phone keyboard. Follow the task exactly. Output only the final text: no quotes, no explanations, no preamble, no markdown. Work from the exact message quoted in the user turn: keep its meaning, names, facts and details. Do not invent topics that are not in that message. Answer in the same language as the input unless asked to translate."
+        system += OutputGuard.outputOnlyRule
         system += nigerianStyleHint(for: text)
         if long { system += " Longer, detailed output is fine when it helps, as long as it stays on this exact message." }
         var user = action.instruction(language: language)
@@ -187,16 +188,16 @@ enum AIService {
         let provider = s.provider
         let (system, user) = buildPrompt(action, text: text, prompt: prompt, language: s.translateLanguage, long: long)
         var lastError: Error?
-
-        if (provider == .auto || provider == .onDevice) && onDeviceAvailable {
-            do {
-                let out = clean(try await runOnDevice(system: system, user: user))
-                if !out.isEmpty { return AIOutput(text: out, engine: "Apple on-device AI") }
-            } catch { lastError = error }
+        let kind: OutputGuard.Kind
+        switch action {
+        case .reply, .compose, .summarize: kind = .generate
+        case .translate: kind = .translate
+        default: kind = .rewrite
         }
-        if let net = await tryNetwork(system: system, user: user, allowNetwork: allowNetwork) {
-            return AIOutput(text: net.text, engine: net.engine)
-        }
+        let input = action == .compose ? prompt : text
+        let (out, err) = await runGuarded(system: system, user: user, tool: action.rawValue, input: input, kind: kind, allowNetwork: allowNetwork)
+        if let o = out { return o }
+        lastError = err
         if let off = offline(action, text: text) {
             return AIOutput(text: off, engine: "Offline rules")
         }
@@ -212,7 +213,9 @@ enum AIService {
     static func runStreaming(_ action: WriteAction, text: String, prompt: String = "", allowNetwork: Bool, long: Bool = false,
                              update: @escaping (String, String) -> Void) async throws -> AIOutput {
         let s = SharedStore.shared
-        let (system, user) = buildPrompt(action, text: text, prompt: prompt, language: s.translateLanguage, long: long)
+        let (system, baseUser) = buildPrompt(action, text: text, prompt: prompt, language: s.translateLanguage, long: long)
+        let memInput = action == .compose ? prompt : text
+        let user = baseUser + RecentOutputs.shared.variationNote(tool: action.rawValue, input: memInput)
         if (s.provider == .auto || s.provider == .onDevice) && onDeviceAvailable {
             #if canImport(FoundationModels)
             if #available(iOS 26.0, *) {
@@ -228,7 +231,8 @@ enum AIService {
                         if !text.isEmpty { DispatchQueue.main.async { update(text, "Apple on-device AI") } }
                     }
                     let final = clean(last)
-                    if !final.isEmpty {
+                    if !final.isEmpty, OutputGuard.acceptable(final, input: memInput, kind: action == .translate ? .translate : .generate) {
+                        RecentOutputs.shared.remember(tool: action.rawValue, input: memInput, output: final)
                         DispatchQueue.main.async { update(final, "Apple on-device AI") }
                         return AIOutput(text: final, engine: "Apple on-device AI")
                     }
@@ -248,16 +252,20 @@ enum AIService {
         let mapped = PidginEnglish.toStandardEnglish(raw, custom: custom)
         var system = "You are WriteWise. " + PidginEnglish.cleanPrompt
         system += PidginEnglish.standardEnglishRule
-        let user = "Speech:\n\"\"\"\n\(mapped)\n\"\"\""
-        var candidate: String?
-        if (s.provider == .auto || s.provider == .onDevice) && onDeviceAvailable {
-            candidate = try? await runOnDevice(system: system, user: user)
+        system += " Fix punctuation, capital letters and grammar, turn any Pidgin or Nigerian English into standard English, drop fillers (um, uh, you know). Keep every idea, name and number; do not answer, reply to or comment on it." + OutputGuard.outputOnlyRule
+        let user = "Speech (verbatim transcript to clean, not a message to you):\n\"\"\"\n\(mapped)\n\"\"\""
+        let accept: (String) -> String? = { raw in
+            OutputGuard.finalize(raw, input: mapped, kind: .clean).map { PidginEnglish.ensureStandard($0) }
         }
-        if candidate == nil, let net = await tryNetwork(system: system, user: user, allowNetwork: allowNetwork, temperature: 0.3) {
-            candidate = net.text
+        if (s.provider == .auto || s.provider == .onDevice) && onDeviceAvailable,
+           let raw = try? await runOnDevice(system: system, user: user), let c = accept(raw) {
+            return c
         }
-        if let c = candidate.map(clean), !c.isEmpty { return PidginEnglish.ensureStandard(c) }
-        return PidginEnglish.ensureStandard(mapped)
+        if let net = await tryNetwork(system: system, user: user, allowNetwork: allowNetwork,
+                                      temperature: OutputGuard.temperature(for: "clean"), accept: accept) {
+            return net.text
+        }
+        return VoiceText.localClean(mapped)     // fast local pass: punctuation, capitals, Pidgin map, safe grammar
     }
 
     // MARK: AI tools (Feature Order) and Write | Reply with Text Preferences
@@ -268,15 +276,10 @@ enum AIService {
         let provider = s.provider
         let (system, user) = task.prompts
         var lastError: Error?
-        if (provider == .auto || provider == .onDevice) && onDeviceAvailable {
-            do {
-                let out = clean(try await runOnDevice(system: system, user: user))
-                if !out.isEmpty { return AIOutput(text: out, engine: "Apple on-device AI") }
-            } catch { lastError = error }
-        }
-        if let net = await tryNetwork(system: system, user: user, allowNetwork: allowNetwork, temperature: 0.7) {
-            return AIOutput(text: net.text, engine: net.engine)
-        }
+        let (out, err) = await runGuarded(system: system, user: user, tool: task.toolKey, input: task.inputText,
+                                          kind: task.guardKind, allowNetwork: allowNetwork, vary: task.toolKey != "synonyms")
+        if let o = out { return o }
+        lastError = err
         if let off = offlineTask(task) {
             return AIOutput(text: off, engine: lastError == nil ? "Offline rules" : "Offline rules (AI failed: \(lastError!.localizedDescription))")
         }
@@ -385,20 +388,66 @@ enum AIService {
     }
 
     /// Custom API (Groq etc.) first, then the keyless Pollinations text endpoint.
-    static func tryNetwork(system: String, user: String, allowNetwork: Bool, temperature: Double = 0.6) async -> (text: String, engine: String)? {
+    /// `accept` cleans + validates a raw answer (nil = unusable, try the next engine).
+    static func tryNetwork(system: String, user: String, allowNetwork: Bool, temperature: Double = 0.6,
+                           accept: ((String) -> String?)? = nil) async -> (text: String, engine: String)? {
         let s = SharedStore.shared
         if s.provider == .offline || !allowNetwork { return nil }
+        let check: (String) -> String? = accept ?? { raw in
+            let out = clean(raw)
+            return out.isEmpty ? nil : out
+        }
         if s.hasUsableAPI {
-            if let raw = try? await runCustom(system: system, user: user, temperature: temperature) {
-                let out = clean(raw)
-                if !out.isEmpty { return (out, "Your API · " + (s.model.isEmpty ? "default" : s.model)) }
+            if let raw = try? await runCustom(system: system, user: user, temperature: temperature), let out = check(raw) {
+                return (out, "Your API · " + (s.model.isEmpty ? "default" : s.model))
             }
         }
-        if let raw = try? await runPollinations(system: system, user: user, temperature: temperature) {
-            let out = clean(raw)
-            if !out.isEmpty { return (out, "Free AI") }
+        if let raw = try? await runPollinations(system: system, user: user, temperature: temperature), let out = check(raw) {
+            return (out, "Free AI")
         }
         return nil
+    }
+
+    private final class Box { var value: AIOutput? }
+
+    /// Engine chain for a tool with per-tool temperature, meta stripping, English / grounding checks, and a
+    /// genuinely different version when the same tool runs again on the same text.
+    static func runGuarded(system: String, user: String, tool: String, input: String, kind: OutputGuard.Kind,
+                           allowNetwork: Bool, vary: Bool = true) async -> (AIOutput?, Error?) {
+        let s = SharedStore.shared
+        let memory = RecentOutputs.shared
+        let again = vary && memory.previous(tool: tool, input: input) != nil
+        let u = vary ? user + memory.variationNote(tool: tool, input: input) : user
+        let temp = min(1.0, OutputGuard.temperature(for: tool) + (again ? 0.25 : 0))
+        let repeatBox = Box()
+        func finish(_ raw: String, engine: String) -> String? {
+            guard var t = OutputGuard.finalize(raw, input: input, kind: kind) else { return nil }
+            if kind != .translate { t = PidginEnglish.ensureStandard(t) }
+            if again && memory.isRepeat(tool: tool, input: input, output: t) {
+                if repeatBox.value == nil { repeatBox.value = AIOutput(text: t, engine: engine) }
+                return nil
+            }
+            return t
+        }
+        var lastError: Error?
+        if (s.provider == .auto || s.provider == .onDevice) && onDeviceAvailable {
+            for _ in 0..<(again ? 2 : 1) {
+                do {
+                    let raw = try await runOnDevice(system: system, user: u)
+                    if let t = finish(raw, engine: "Apple on-device AI") {
+                        if vary { memory.remember(tool: tool, input: input, output: t) }
+                        return (AIOutput(text: t, engine: "Apple on-device AI"), nil)
+                    }
+                } catch { lastError = error; break }
+            }
+        }
+        if let net = await tryNetwork(system: system, user: u, allowNetwork: allowNetwork, temperature: temp,
+                                      accept: { finish($0, engine: "AI") }) {
+            if vary { memory.remember(tool: tool, input: input, output: net.text) }
+            return (AIOutput(text: net.text, engine: net.engine), nil)
+        }
+        if let r = repeatBox.value { return (r, nil) }
+        return (nil, lastError)
     }
 
     /// Keyless text endpoint used in the user's other apps. Rate-limited (about one reply every 45 seconds).
@@ -406,7 +455,7 @@ enum AIService {
         guard let url = URL(string: "https://text.pollinations.ai/openai") else {
             throw AIError.network("The free AI address isn't valid.")
         }
-        var req = URLRequest(url: url, timeoutInterval: 45)
+        var req = URLRequest(url: url, timeoutInterval: 30)
         req.httpMethod = "POST"
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.setValue("https://writewise.app", forHTTPHeaderField: "Referer")
@@ -496,18 +545,39 @@ enum AIService {
     static func runCustom(system: String, user: String, temperature: Double = 0.6) async throws -> String {
         let s = SharedStore.shared
         let model = s.model.trimmingCharacters(in: .whitespacesAndNewlines)
+        let groq = normalizedBase().contains("groq.com")
+        let primary = model.isEmpty ? (groq ? "llama-3.3-70b-versatile" : "gpt-4o-mini") : model
         do {
-            let fallback = normalizedBase().contains("groq.com") ? "llama-3.3-70b-versatile" : "gpt-4o-mini"
-            return try await chat(model: model.isEmpty ? fallback : model, system: system, user: user, temperature: temperature)
-        } catch AIError.network(let msg) {
-            // Groq retires models now and then: fall back to the small always-on model.
-            let lower = msg.lowercased()
-            if normalizedBase().contains("groq.com"), model != "llama-3.1-8b-instant",
-               lower.contains("does not exist") || lower.contains("decommissioned") || lower.contains("not found") {
-                return try await chat(model: "llama-3.1-8b-instant", system: system, user: user, temperature: temperature)
+            return try await chatRetrying(model: primary, system: system, user: user, temperature: temperature)
+        } catch {
+            // Groq: the big model is rate-limited sooner or may be retired; the 8B model is always on.
+            if groq, primary != "llama-3.1-8b-instant" {
+                return try await chatRetrying(model: "llama-3.1-8b-instant", system: system, user: user, temperature: temperature)
             }
-            throw AIError.network(msg)
+            throw error
         }
+    }
+
+    /// One retry after a short pause for timeouts, rate limits and server errors.
+    private static func chatRetrying(model: String, system: String, user: String, temperature: Double) async throws -> String {
+        do {
+            return try await chat(model: model, system: system, user: user, temperature: temperature)
+        } catch {
+            guard isTransient(error) else { throw error }
+            try? await Task.sleep(nanoseconds: 800_000_000)
+            return try await chat(model: model, system: system, user: user, temperature: temperature)
+        }
+    }
+
+    static func isTransient(_ e: Error) -> Bool {
+        if let u = e as? URLError {
+            return [.timedOut, .networkConnectionLost, .cannotConnectToHost, .dnsLookupFailed].contains(u.code)
+        }
+        if case AIError.network(let m) = e {
+            let l = m.lowercased()
+            return ["rate", "429", "500", "502", "503", "504", "overloaded", "timeout", "try again"].contains { l.contains($0) }
+        }
+        return false
     }
 
     private static func chat(model: String, system: String, user: String, temperature: Double = 0.6) async throws -> String {
@@ -518,7 +588,7 @@ enum AIService {
         guard let url = URL(string: normalizedBase() + "/chat/completions"), url.scheme != nil else {
             throw AIError.network("The API URL isn't valid.")
         }
-        var req = authorizedRequest(url, timeout: 60)
+        var req = authorizedRequest(url, timeout: 25)
         req.httpMethod = "POST"
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         let body: [String: Any] = [
@@ -563,7 +633,7 @@ enum AIService {
     }
 
     static func clean(_ s: String) -> String {
-        var t = s
+        var t = OutputGuard.stripMeta(s)
         if let r = t.range(of: "</think>") { t = String(t[r.upperBound...]) }
         t = t.trimmingCharacters(in: .whitespacesAndNewlines)
         var lines = t.components(separatedBy: "\n")

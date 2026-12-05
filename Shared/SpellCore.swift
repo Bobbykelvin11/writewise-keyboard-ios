@@ -120,6 +120,29 @@ enum SpellCore {
 
     /// Best replacement among 1-edit dictionary words and spell-checker guesses.
     /// Score = edit distance first, then word frequency, with bonuses for neighbouring-key typos.
+    /// Typing-aware edit distance: a neighbouring key, swapped letters or a doubled / missed double
+    /// letter cost less than an unrelated letter. (Optimal string alignment with weights.)
+    static func keyDistance(_ typed: String, _ cand: String) -> Double {
+        let a = Array(typed), b = Array(cand)
+        if a.isEmpty { return Double(b.count) * 0.8 }
+        if b.isEmpty { return Double(a.count) * 0.8 }
+        var d = Array(repeating: Array(repeating: 0.0, count: b.count + 1), count: a.count + 1)
+        for i in 1...a.count { d[i][0] = d[i - 1][0] + 0.8 }
+        for j in 1...b.count { d[0][j] = d[0][j - 1] + 0.8 }
+        for i in 1...a.count {
+            for j in 1...b.count {
+                let extra = (i >= 2 && a[i - 1] == a[i - 2]) ? 0.5 : 0.8          // typed a letter too many
+                let missed = (j >= 2 && b[j - 1] == b[j - 2]) ? 0.5 : 0.8         // missed a (double) letter
+                let sub: Double = a[i - 1] == b[j - 1] ? 0 : ((neighbours[a[i - 1]]?.contains(b[j - 1]) ?? false) ? 0.6 : 1.0)
+                d[i][j] = min(d[i - 1][j] + extra, d[i][j - 1] + missed, d[i - 1][j - 1] + sub)
+                if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
+                    d[i][j] = min(d[i][j], d[i - 2][j - 2] + 0.6)
+                }
+            }
+        }
+        return d[a.count][b.count]
+    }
+
     static func best(for word: String, rank: (String) -> Int?, guesses: [String] = []) -> String? {
         let lower = word.lowercased()
         var best: (word: String, score: Int)?
@@ -128,17 +151,20 @@ enum SpellCore {
             if adjacent { score -= 6_000 }
             if isDoubling(lower, cand) { score -= 3_000 }   // "helo" -> "hello" beats "help"
             if cand.first == lower.first { score -= 2_000 }
+            // typing-aware tie-break between candidates at the same edit distance
+            score += Int(keyDistance(lower, cand) * 4_000)
             if best == nil || score < best!.score { best = (cand, score) }
         }
         for (cand, adj) in edits1(lower) where rank(cand) != nil {
             consider(cand, distance: 1, adjacent: adj)
         }
-        let limit = word.count >= 6 ? 2 : 1
+        // spell-checker guesses: up to 2 edits for words of 5+ letters when the slips are typing-like
         for g in guesses.prefix(6) {
             let gl = g.lowercased()
             guard !gl.contains(" "), gl.allSatisfy({ $0.isLetter || $0 == "'" }) else { continue }
             let d = damerau(lower, gl)
-            if d <= limit { consider(gl, distance: d, adjacent: false) }
+            let ok = d <= 1 || (d == 2 && (word.count >= 6 || (word.count >= 5 && keyDistance(lower, gl) <= 1.6)))
+            if ok { consider(gl, distance: d, adjacent: false) }
         }
         guard let b = best, b.word != lower else { return nil }
         return matchCase(b.word, like: word)

@@ -153,7 +153,42 @@ enum AITask: Equatable {
         }
     }
 
-    static let baseSystem = "You are WriteWise, a writing assistant built into a phone keyboard. Output only the final text: no quotes, no explanations, no preamble, no markdown. Keep names and facts." + PidginEnglish.standardEnglishRule
+    static let baseSystem = "You are WriteWise, a writing assistant built into a phone keyboard. Output only the final text: no quotes, no explanations, no preamble, no markdown. Keep names and facts. Work only on the exact text given between the triple quotes; never add new topics." + PidginEnglish.standardEnglishRule + OutputGuard.outputOnlyRule
+
+    /// Key for temperature and "again" memory.
+    var toolKey: String {
+        switch self {
+        case .write: return "write"
+        case .reply: return "reply"
+        case .tone: return "tone"
+        case .continueText: return "continue"
+        case .checkGrammar: return "checkgrammar"
+        case .ask: return "ask"
+        case .translate: return "translate"
+        case .paraphrase: return "paraphrase"
+        case .synonyms: return "synonyms"
+        }
+    }
+
+    /// The text the tool works on (for grounding checks).
+    var inputText: String {
+        switch self {
+        case .write(let p, _): return p
+        case .reply(let m, _, _): return m
+        case .tone(_, let t), .continueText(let t), .checkGrammar(let t), .paraphrase(let t): return t
+        case .ask(let q, _): return q
+        case .translate(let t, _): return t
+        case .synonyms(let w, _): return w
+        }
+    }
+
+    var guardKind: OutputGuard.Kind {
+        switch self {
+        case .tone, .checkGrammar, .paraphrase: return .rewrite
+        case .translate: return .translate
+        default: return .generate
+        }
+    }
 
     var prompts: (system: String, user: String) {
         let sys = AITask.baseSystem
