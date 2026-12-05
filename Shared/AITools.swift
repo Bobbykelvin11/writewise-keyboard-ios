@@ -160,7 +160,7 @@ enum AITask: Equatable {
             u += "\n\nRequest: \(p)"
             return (sys, u)
         case .reply(let m, let prefs, let instr):
-            var u = "Write a reply \(prefs.type == .email ? "email" : "text message") to the message below, as the person who received it, in a \(prefs.tone.guide) tone. \(prefs.length.guide)"
+            var u = "Reply directly and specifically to this exact message as \(prefs.type == .email ? "an email" : "a text message"), as the person who received it, in a \(prefs.tone.guide) tone. \(prefs.length.guide) Address every point and question it contains. Do not invent topics."
             if prefs.type == .email { u += " Include a greeting and a sign-off." }
             if !instr.isEmpty { u += "\nWhat to say: \(instr)" }
             u += "\n\nMessage:\n\"\"\"\n\(m)\n\"\"\""

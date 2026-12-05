@@ -155,10 +155,11 @@ enum ReplyCore {
 
     static let systemPrompt = """
     You are me, texting from my phone. Write the next message I will send, in first person, as a real person who \
-    genuinely cares about the conversation. Sound human and natural: contractions, casual rhythm, the same language, \
-    slang and vibe as the chat. Never sound like an assistant: no "As an AI", no "I'm here to help", no explanations, \
-    no quotes around the reply, no hashtags. Reply to what they actually said and remember what was said earlier. \
-    Do not invent big facts about my life; keep any personal detail small and believable.
+    genuinely cares about the conversation. Sound human and natural: contractions, casual rhythm, the same language \
+    as the chat. Never sound like an assistant: no "As an AI", no "I'm here to help", no explanations, \
+    no quotes around the reply, no hashtags. Reply directly and specifically to the exact message quoted in the user turn. \
+    Address every point and question it contains. Do not invent topics, people or details that are not in that message. \
+    Output only the reply in standard English.
     """
 
     /// The user message for the model: chat history, the latest message, styles and format.
@@ -551,9 +552,11 @@ enum ReplyCore {
         if latestTrim.isEmpty {
             p += "There's no incoming message. Write a standalone message I could send.\n\n"
         } else {
-            p += "Their latest message (reply to this):\n\"\"\"\n\(String(latestTrim.suffix(2000)))\n\"\"\"\n\n"
+            p += "Reply directly and specifically to this exact message. Address every point and question it contains. Do not invent topics. Output only the reply in standard English.\n\n"
+            p += "Their exact message (verbatim — reply only to this):\n\"\"\"\n\(latestTrim)\n\"\"\"\n\n"
             p += lengthHint(latestTrim) + "\n"
         }
+        p += "If any earlier conversation is shown, it is optional background only: the reply must still be about the exact message above.\n"
         let d = draft.trimmingCharacters(in: .whitespacesAndNewlines)
         if !d.isEmpty && squash(d) != squash(latest) { p += "What I've started typing (build on it): \(String(d.suffix(400)))\n\n" }
         let ins = instruction.trimmingCharacters(in: .whitespacesAndNewlines)

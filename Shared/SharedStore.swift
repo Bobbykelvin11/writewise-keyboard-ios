@@ -231,10 +231,47 @@ final class SharedStore {
         set { defaults.set(newValue.rawValue, forKey: "provider") }
     }
     var baseURL: String { get { string("baseURL") } set { defaults.set(newValue, forKey: "baseURL") } }
-    var apiKey: String { get { string("apiKey") } set { defaults.set(newValue, forKey: "apiKey") } }
+    var apiKey: String {
+        get {
+            if let k = KeyStore.password(), !k.isEmpty { return k }
+            let a = string("apiKey")
+            if !a.isEmpty { return a }
+            return UserDefaults.standard.string(forKey: "ww_apiKey") ?? ""
+        }
+        set {
+            let k = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
+            defaults.set(k, forKey: "apiKey")
+            UserDefaults.standard.set(k, forKey: "ww_apiKey")
+            KeyStore.set(k)
+            // A pasted Groq key should just work, even if the API URL was never filled in.
+            if !k.isEmpty, baseURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                baseURL = AIPreset.all.first(where: { $0.id == "groq" })?.baseURL ?? "https://api.groq.com/openai/v1"
+                if model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    model = AIPreset.all.first(where: { $0.id == "groq" })?.model ?? "llama-3.3-70b-versatile"
+                }
+            }
+        }
+    }
     var model: String { get { string("model") } set { defaults.set(newValue, forKey: "model") } }
     var translateLanguage: String { get { string("translateLanguage", "Spanish") } set { defaults.set(newValue, forKey: "translateLanguage") } }
-    var hasCustomEndpoint: Bool { !baseURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+    /// The URL the keyboard will actually call: a saved URL, or Groq once a key has been pasted.
+    var resolvedBaseURL: String {
+        let u = baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !u.isEmpty { return u }
+        if !apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return "https://api.groq.com/openai/v1"
+        }
+        return ""
+    }
+    var hasCustomEndpoint: Bool { !resolvedBaseURL.isEmpty }
+    var hasUsableAPI: Bool {
+        let u = resolvedBaseURL
+        guard !u.isEmpty else { return false }
+        if !apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return true }
+        guard let host = URL(string: u)?.host?.lowercased() else { return false }
+        return host == "localhost" || host.hasSuffix(".local") || host.hasPrefix("192.168.") || host.hasPrefix("10.")
+            || host.hasPrefix("172.") || host.hasPrefix("127.") || host.hasPrefix("100.")
+    }
 
     // MARK: Keyboard toggles (v1.8: one list shared by the app and the in-keyboard settings)
     var prefs: PrefValues { PrefValues.load { self.defaults.object(forKey: $0) } }
